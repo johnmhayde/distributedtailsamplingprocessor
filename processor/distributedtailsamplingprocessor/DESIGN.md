@@ -1,0 +1,314 @@
+# Distributed Tail Sampling Processor: design
+
+Status: draft for review (Phase 1). Cross-references such as `A6` and `E3` point to
+[ASSUMPTIONS.md](./ASSUMPTIONS.md).
+
+## 0. Orientation notes (Phase 0)
+
+### 0.1 `tailsamplingprocessor` (behaviour this component mirrors)
+
+- **Ingest to grouping.** `ConsumeTraces` splits each `ResourceSpans` by trace ID
+  (`splitResourceSpansByTrace`) and sends `[]traceBatch` to a single event loop per shard
+  (`num_shards`, routed by a hash of the trace ID). The loop owns `idToTrace` and a FIFO
+  `deleteTraceQueue`.
+- **Decision timing.** Each new trace goes into an `idbatcher` bucket. A 1 s ticker pops the
+  bucket that is `decision_wait` old and evaluates those traces
+  (`samplingPolicyOnTick`). `decision_wait_after_root_received` can shorten the wait once the
+  root span has been seen.
+- **Policy evaluation (`makeDecision`).** Drop policies are evaluated first. Then every other
+  policy is evaluated (or until the first match with `sample_on_first_match`). If any policy
+  returns `Sampled`, the trace is sampled. Among the sampled votes, the **smallest (least strict)
+  threshold** wins and becomes the outgoing `th`, but only behind the
+  `processor.tailsamplingprocessor.usetracestate` gate (see E3).
+- **`sampling_strategy`.** `trace-complete` (the default) decides at the tick on the whole
+  trace. `span-ingest` evaluates every incoming batch. A terminal `Sampled` result releases the
+  trace immediately, and everything else waits for cleanup. Stateful policies are rejected in
+  `span-ingest` mode. Our design is effectively "span-ingest for keep votes, trace-complete for
+  release".
+- **`decision_cache`.** Two LRU caches, `sampled_cache_size` and `non_sampled_cache_size`.
+  `processCachedTrace` short-circuits late spans: forward them if the trace was sampled, drop
+  them if not.
+- **Memory.** At `num_traces`, the loop either evicts the oldest trace (`dropTrace`, so its spans
+  are lost) or, with `block_on_overflow`, ticks until space is free.
+- **Shutdown.** Closing `workChan` makes the loop decide every pending trace immediately,
+  unless `drop_pending_traces_on_shutdown` is set.
+- **Policies used here:**
+  - `status_code.status_codes: [OK|ERROR|UNSET]`: keep if any span has one of these statuses.
+  - `latency.threshold_ms` / `upper_threshold_ms`: **trace-level**. It measures min start to max
+    end across all spans seen so far, not a single span's duration. This matters for us (E1).
+  - `probabilistic.sampling_percentage` / `hash_salt`: a salted FNV hash of the trace ID by
+    default. Behind the `usetracestate` gate it uses `ot=rv` (or `TraceIDToRandomness`) with
+    `pkg/sampling` thresholds, but only when the trace carries OTel sampling info (E2).
+- The evaluators live in `tailsamplingprocessor/internal/sampling` and can't be imported. The
+  three we need are each under about 60 lines and are reimplemented, not copied, because their
+  semantics differ (E1, E2).
+
+### 0.2 `adaptivetailsamplingprocessor` (structural template)
+
+- Layout: `config.go`, `config.schema.yaml`, `factory.go`, `processor.go`, `cache.go`,
+  `internal/{metadata,metadatatest}` (generated), `internal/sampler`, `doc.go`, `metadata.yaml`,
+  `documentation.md` (generated), `Makefile` (`include ../../Makefile.Common`), and tests that
+  include `readme_examples_test.go`, which checks that the YAML in the README parses.
+- `metadata.yaml`: metrics named `processor_adaptive_tail_sampling_<thing>`, `stability:
+  development` per metric, `{unit}` curly-brace units, `tests.skip_context_propagation: true`.
+  We use the prefix `processor_distributed_tail_sampling_`.
+- Factory: `processor.NewFactory(metadata.Type, createDefaultConfig, processor.WithTraces(…,
+  metadata.TracesStability))`, with a plain `newProcessor(set, cfg, next)`.
+- Tracestate: it reads the strictest incoming `ot=th` and the first `ot=rv` (falling back to
+  the trace ID). It then combines the incoming threshold with its own rate (`effectiveThreshold`)
+  so the outgoing `th` is never less strict than the incoming one, and counts unparseable
+  tracestate in a metric. We use the same composition rule.
+- README outline worth copying: How it works, Configuration, per-policy sections, Decision
+  cache, Buffer overflow and eviction, Deployment considerations, Known limitations,
+  Relationship to `tail_sampling`, Interoperability with upstream sampling.
+
+### 0.3 Dependencies
+
+`github.com/redis/go-redis/v9 v9.24.1` is used by `redisreceiver`, `redisstorageextension` and
+`redisfleettrackerextension`. `github.com/alicebob/miniredis/v2 v2.41.0` is used by
+`redisfleettrackerextension`. Neither existing Redis component supports Cluster. miniredis
+doesn't speak the Cluster protocol, so Cluster behaviour is tested as follows: slot and node
+grouping logic is unit-tested directly, and a real Redis Cluster runs in the Phase 7 harness
+(and optionally in an `integrationtest` sub-module, following the `redisfleettrackerextension`
+pattern). See E8.
+
+### 0.4 `pkg/sampling`
+
+The helpers we need are all exported: `TraceIDToRandomness`, `NewW3CTraceState(...).OTelValue()`,
+`RValueRandomness`, `TValueThreshold`, `ProbabilityToThreshold`, `Threshold.ShouldSample`,
+`ThresholdLessThan` / `ThresholdGreater`, `UpdateTValueWithSampling` (which refuses to make `th`
+less strict) and `AlwaysSampleThreshold` (`th=0`).
+
+---
+
+## 1. Overview
+
+```
+            round-robin LB (no trace affinity)
+           /               |                \
+   collector A        collector B        collector C
+   buffer spans       buffer spans       buffer spans
+   eval keep pols     eval keep pols     eval keep pols
+        \  SET NX first_seen / SET keep / INCR rate  /
+         \____________________|_____________________/
+                            Redis
+        at deadline: MGET keep  -> release or drop local spans
+```
+
+Each collector buffers **only the spans it received**. Only decisions are shared. A trace is
+complete downstream when every collector holding part of it reaches the same verdict, and the
+design is built around making that verdict consistent.
+
+## 2. Key schema (1.1)
+
+All keys for a trace share a Cluster hash tag on the trace ID, so a trace's keys sit in one slot:
+
+| Key | Written by | Value | TTL |
+|-----|-----------|-------|-----|
+| `{prefix}:{tenant}:{<traceID hex>}:first_seen` | Every collector on first sight, `SET NX` | Unix ms of the first sighting | `2 × (decision_wait + decision_grace)` (E7) |
+| `{prefix}:{tenant}:{<traceID hex>}:keep` | A collector whose keep policy matched, `SET NX` | Name of the policy that kept the trace (E4) | `key_ttl` |
+| `{prefix}:rl:{tenant}:{window index}` | `INCR` before a keep write | Count of keeps in the window | `2 × window` |
+
+`{prefix}` defaults to `dts`. Only the trace ID is inside the braces, which is what makes it the
+Cluster hash tag. The tenant comes from `tenant_key` (A2, A11).
+
+## 3. One-way decision (1.2)
+
+Collectors only ever write `keep`. There is no `drop` key, so there is no write–write race and
+no overwrite. The final verdict for a trace is:
+
+```
+kept = keepKeyExists(trace)            // Redis, any collector
+    || probabilistic.Keep(trace)       // local, deterministic, no Redis
+```
+
+A missing key never means "drop" on its own. It means "no keep policy has matched yet", and the
+probabilistic policy still applies.
+
+## 4. Probabilistic policy (1.3)
+
+- Evaluated locally and **never touches Redis**.
+- Randomness comes from the span's `ot=rv` when present, otherwise
+  `sampling.TraceIDToRandomness(traceID)`. The threshold is
+  `sampling.ProbabilityToThreshold(sampling_percentage/100)` (100 gives `AlwaysSampleThreshold`,
+  0 gives "never"). The decision is `threshold.ShouldSample(randomness)`.
+- It is evaluated **per span** (A8). A collector holding spans 1–3 and one holding spans 4–6 use
+  the same inputs, so every collector reaches the same answer.
+- `hash_salt` is rejected (E2): salting would break W3C consistency.
+
+### Outgoing `th` (5.5)
+
+On a kept trace, every span gets
+`th_out = combine(th_in, min_threshold(votes))` (E3, proposed). Here:
+
+- any keep-policy vote (local or from Redis) is `th=0`, so `th_out = th_in`
+- a probabilistic-only keep uses the policy's threshold
+- `combine` uses `UpdateTValueWithSampling`, so the outgoing value is never less strict than the
+  upstream head-sampling `th`. Unparseable tracestate is left alone and counted.
+
+## 5. Evaluation timing (1.4)
+
+1. **Ingest (per batch, on the ingest goroutine).** Group spans by trace and append them to the
+   buffer. On **first sight** of a trace, queue a `first_seen` write and set the provisional
+   deadline `local_now + decision_wait + decision_grace`. Evaluate `status_code` and `latency` on
+   the **new spans only**. On the first local match for a trace, mark it `localKeep` and queue
+   `MarkKeep`, subject to `AllowRate`. Each trace writes `keep` at most once per collector. Ingest
+   never waits for Redis: writes go to a bounded queue that a writer goroutine flushes as
+   pipelines (every `N` ops or every 5 ms).
+2. **Anchor.** The `first_seen` pipeline (`SET NX` + `GET`, one round trip, works on Redis 6)
+   returns the shared anchor. The deadline becomes `anchor + decision_wait + decision_grace`. If
+   the anchor is earlier than our own sighting (it usually is), the deadline moves earlier. A late
+   span that reaches a collector that never saw the trace finds an old anchor, so its deadline is
+   already past and it is decided at the next tick (this is the "then Redis" path in §7).
+3. **Deadline (tick, every `tick_interval` = 1 s, matching `tailsamplingprocessor`).** Collect
+   the due traces, read their `keep` keys in batches of `read_batch_size`, and keep a trace if
+   Redis says keep **or** the probabilistic policy says keep. Otherwise drop it. Record each
+   verdict in the decision cache.
+
+`decision_grace` covers write propagation, the tick granularity and clock skew (A3). By the time
+any collector reads, every keep write made at ingest before the other collectors' deadlines has
+landed.
+
+## 6. Read strategy (1.5)
+
+**Chosen: (a) batched reads per tick.** On standalone Redis this is `MGET` over up to
+`read_batch_size` keys. On Cluster it is pipelined `GET`s, which go-redis groups per node (E6).
+
+Reasons: there is no extra moving part, and the cost is one read per (trace, collector) at its
+deadline, which is predictable. It also tolerates collectors joining and leaving without
+consumer-group management. The `decisionStore.GetDecisions` interface is the hook: option
+(b), a keep-stream subscriber that maintains a local keep-set, would implement the same method,
+returning hits from the local set and falling back to `MGET` for misses during warm-up. It
+becomes worth doing once Redis read ops per second dominate (see the Phase 7 benchmark).
+
+## 7. Late spans (1.6)
+
+A span for a trace that is no longer buffered:
+
+1. **Local decision cache** (LRU, `decision_cache.sampled_cache_size` /
+   `non_sampled_cache_size`, as in `tailsamplingprocessor`). On a sampled hit, forward the span
+   with the cached `th`. On a not-sampled hit, drop it. A keep-policy match on a late span still
+   triggers `MarkKeep`, so collectors still waiting can benefit.
+2. **Cache miss.** Buffer the span as a "new" trace. Its `first_seen` anchor comes back old, so it
+   is decided at the next tick through **Redis**, then the **probabilistic** policy.
+
+`key_ttl` (the keep key) must be greater than `decision_wait + decision_grace` (validated).
+The default of 5 m covers late spans well past the buffer window.
+
+## 8. Global rate limiting (1.7)
+
+- Configured as `rate_limit.traces_per_window` per tenant per `rate_limit.window` (0 disables it).
+- Before the first `MarkKeep` for a trace: pipeline `INCR {prefix}:rl:{tenant}:{floor(now/window)}`
+  and `PEXPIRE …  2×window`. If the count exceeds the limit, the keep is not written, the
+  trace falls back to probabilistic, and `rate_limited_keeps` is incremented.
+- It counts **traces**, not spans. A trace already in the local decision cache, or already marked
+  `localKeep`, is not counted again. Cross-collector double counting is possible but rare (L2).
+- Only keep policies are limited. `probabilistic` is already bounded by its percentage.
+
+## 9. Memory and buffering (1.8)
+
+- `num_traces` (default 50 000) bounds buffered traces. It is enforced by sharded maps, each
+  holding `num_traces / shards` traces, with FIFO eviction of the oldest trace.
+- **Evicted trace:** decided immediately with **no Redis read** (L3). It is kept if `localKeep`
+  is set or the probabilistic policy says keep, and dropped otherwise. The verdict goes into the
+  decision cache, and the `evictions` metric records the outcome.
+- `expected_new_traces_per_sec` pre-sizes maps, as in `tailsamplingprocessor`.
+- Write queue: bounded at `num_traces`. When it is full, the write is dropped and counted as a
+  Redis error for that trace (`keep_local` still keeps a locally matched trace).
+
+### 9.1 Failure modes (1.9)
+
+| Failure | Behaviour |
+|---------|-----------|
+| Redis unreachable or slow | Every call has a timeout (`read_timeout` / `write_timeout`, default 200 ms). Failing traces follow `redis_unavailable_behavior`. Probabilistic keeps working unchanged. The `redis_errors` and `decisions{redis_available=false}` metrics are incremented. Logs are rate-limited at `warn`. |
+| `keep_local` (proposed default, A6) | Keep the trace if **this collector** matched a keep policy, or if probabilistic says keep. Other collectors drop their parts, so the trace may be partial. Rate limiting falls back to a local token bucket (L1). |
+| `probabilistic_only` | Only the probabilistic policy decides. Traces stay complete, but error and latency traces are missed during the outage. |
+| Partial Cluster outage | Errors are reported **per key** (E5). Only traces whose slots are unreachable fall back. The rest are decided normally. |
+| Collector restart mid-trace | Buffered spans are lost (L4). Keep keys and anchors survive in Redis, so spans arriving after the restart are decided correctly. |
+| Shutdown with pending traces | Matches `tailsamplingprocessor`. With `drop_pending_traces_on_shutdown: false` (the default), every pending trace is decided immediately with one final batched read, bounded by the shutdown context. Then the writer is flushed and the Redis client closed. With `true`, pending traces are dropped. `goleak` verifies that no goroutines leak. |
+
+**Why `keep_local` as the default:** with the default config (no `probabilistic` policy),
+`probabilistic_only` drops **every** trace during an outage, errors included. That silently loses
+exactly the data operators care about most. A partial error trace still shows the failing span,
+and it is visibly partial. Users who prefer completeness can opt into `probabilistic_only`.
+
+## 10. Config schema (1.10)
+
+```yaml
+processors:
+  distributed_tail_sampling:
+    decision_wait: 30s               # same as tail_sampling
+    decision_grace: 2s               # new: covers write propagation and clock skew
+    num_traces: 50000                # same as tail_sampling
+    expected_new_traces_per_sec: 0   # same as tail_sampling
+    drop_pending_traces_on_shutdown: false  # same as tail_sampling
+    decision_cache:                  # same as tail_sampling
+      sampled_cache_size: 100000
+      non_sampled_cache_size: 100000
+    tenant_key: ""                   # attribute name; resource attributes checked first, then span attributes
+    key_prefix: dts
+    key_ttl: 5m                      # TTL of keep keys; must be > decision_wait + decision_grace
+    read_batch_size: 1000
+    redis_unavailable_behavior: keep_local   # keep_local | probabilistic_only
+    rate_limit:
+      traces_per_window: 0           # 0 = unlimited; per tenant
+      window: 1s
+    redis:
+      endpoint: localhost:6379       # either endpoint...
+      cluster_endpoints: []          # ...or cluster seed nodes, not both
+      username: ""
+      password: ""                   # configopaque.String, never logged
+      db: 0                          # rejected together with cluster_endpoints
+      tls:                           # configtls.ClientConfig
+        insecure: true
+      dial_timeout: 1s
+      read_timeout: 200ms
+      write_timeout: 200ms
+      pool_size: 0                   # 0 = go-redis default (10 × GOMAXPROCS)
+    policies:                        # required, at least one
+      - name: errors
+        type: status_code
+        status_code: { status_codes: [ERROR] }
+      - name: slow-spans
+        type: latency
+        latency: { threshold_ms: 2000, upper_threshold_ms: 0 }   # PER SPAN (E1)
+      - name: baseline
+        type: probabilistic
+        probabilistic: { sampling_percentage: 5 }                # hash_salt rejected (E2)
+```
+
+Differences from `tailsamplingprocessor`: the per-span `latency` (E1); `hash_salt` (E2); the
+added `decision_grace`, `redis`, `key_*`, `tenant_key`, `rate_limit` and
+`redis_unavailable_behavior` fields; and the omitted `sampling_strategy`, `sample_on_first_match`,
+`block_on_overflow`, `num_shards`, `tail_storage` and `decision_wait_after_root_received`.
+Rate limiting is global, not a `rate_limiting` policy, because a policy-level limiter is
+per-collector by nature.
+
+Validation (3.2): at least one policy; unique non-empty names; a known type; non-empty
+`status_codes` from {OK, ERROR, UNSET}; `threshold_ms > 0` and `upper_threshold_ms` either 0 or
+greater than `threshold_ms`; `sampling_percentage` in [0, 100]; exactly one of `endpoint` or
+`cluster_endpoints`; `key_ttl > decision_wait + decision_grace`; `decision_wait > 0`;
+`read_batch_size > 0`; a known `redis_unavailable_behavior`.
+
+## 11. Internal structure
+
+```
+config.go factory.go processor.go     public surface is only Config + NewFactory
+internal/store      decisionStore interface, redisStore, fakeStore (tests)
+internal/policy     statusCode, latency, probabilistic evaluators (per span)
+internal/buffer     sharded trace buffer, deadline queue, eviction
+internal/metadata   mdatagen output
+```
+
+```go
+type traceKey struct{ Tenant string; TraceID pcommon.TraceID }
+type decisionStore interface {
+    FirstSeen(ctx context.Context, keys []traceKey, now time.Time) (map[traceKey]time.Time, map[traceKey]error)
+    MarkKeep(ctx context.Context, reqs []keepRequest) map[traceKey]error
+    GetDecisions(ctx context.Context, keys []traceKey) (map[traceKey]string /*policy*/, map[traceKey]error)
+    AllowRate(ctx context.Context, tenant string, now time.Time) (bool, error)
+    Close() error
+}
+```
+
+All time comes from an injectable clock, so tests never use `time.Sleep`.
