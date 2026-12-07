@@ -298,21 +298,27 @@ greater than `threshold_ms`; `sampling_percentage` in [0, 100]; `endpoint` set; 
 
 ```
 config.go factory.go processor.go     public surface is only Config + NewFactory
-internal/store      decisionStore interface, redisStore, fakeStore (tests)
+internal/store      DecisionStore interface, RedisStore, FakeStore (tests)
 internal/policy     statusCode, latency, probabilistic evaluators (per span)
 internal/buffer     sharded trace buffer, deadline queue, eviction
+redis_client.go     builds the go-redis client (TLS, timeouts) from the redis: block
 internal/metadata   mdatagen output
 ```
 
 ```go
-type traceKey struct{ Tenant string; TraceID pcommon.TraceID }
-type decisionStore interface {
-    FirstSeen(ctx context.Context, keys []traceKey, now time.Time) (map[traceKey]time.Time, map[traceKey]error)
-    MarkKeep(ctx context.Context, reqs []keepRequest) map[traceKey]error
-    GetDecisions(ctx context.Context, keys []traceKey) (map[traceKey]string /*policy*/, map[traceKey]error)
+// internal/store: every batch method returns one result per input, in order.
+type Key struct{ Tenant string; TraceID pcommon.TraceID }
+type DecisionStore interface {
+    FirstSeen(ctx context.Context, keys []Key, now time.Time) []FirstSeenResult // {Time, Err}
+    MarkKeep(ctx context.Context, reqs []KeepRequest) []error                   // {Key, Policy}
+    GetDecisions(ctx context.Context, keys []Key) []Decision                    // {Keep, Policy, Err}
     AllowRate(ctx context.Context, tenant string, now time.Time) (bool, error)
     Close() error
 }
 ```
+
+Implementations: `RedisStore` (go-redis, one round trip per call, each call bounded by
+`redis.write_timeout + redis.read_timeout`) and `FakeStore` (in memory, with whole-store and
+per-key failure injection; several processors can share one to simulate a fleet).
 
 All time comes from an injectable clock, so tests never use `time.Sleep`.
