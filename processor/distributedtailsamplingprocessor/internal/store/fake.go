@@ -7,21 +7,23 @@ import (
 	"context"
 	"sync"
 	"time"
+
+	"go.opentelemetry.io/collector/pdata/pcommon"
 )
 
 // FakeStore is an in-memory DecisionStore for tests. Several processors can
 // share one FakeStore to simulate collectors sharing Redis. Keys never expire.
 type FakeStore struct {
 	mu        sync.Mutex
-	firstSeen map[Key]time.Time
-	keeps     map[Key]string
-	rates     map[rateBucket]int64
+	firstSeen map[pcommon.TraceID]time.Time
+	keeps     map[pcommon.TraceID]string
+	rates     map[int64]int64
 
 	rateLimit  int64
 	rateWindow time.Duration
 
 	failAll  error
-	failKeys map[Key]error
+	failKeys map[pcommon.TraceID]error
 
 	calls FakeCalls
 }
@@ -31,22 +33,17 @@ type FakeCalls struct {
 	FirstSeen, MarkKeep, GetDecisions, AllowRate int
 }
 
-type rateBucket struct {
-	tenant string
-	window int64
-}
-
 var _ DecisionStore = (*FakeStore)(nil)
 
 // NewFakeStore returns an empty FakeStore. A rateLimit of 0 disables rate limiting.
 func NewFakeStore(rateLimit int64, rateWindow time.Duration) *FakeStore {
 	return &FakeStore{
-		firstSeen:  map[Key]time.Time{},
-		keeps:      map[Key]string{},
-		rates:      map[rateBucket]int64{},
+		firstSeen:  map[pcommon.TraceID]time.Time{},
+		keeps:      map[pcommon.TraceID]string{},
+		rates:      map[int64]int64{},
 		rateLimit:  rateLimit,
 		rateWindow: rateWindow,
-		failKeys:   map[Key]error{},
+		failKeys:   map[pcommon.TraceID]error{},
 	}
 }
 
@@ -58,24 +55,23 @@ func (f *FakeStore) FailAll(err error) {
 	f.failAll = err
 }
 
-// FailKey makes calls for one key fail with err, simulating a partial outage.
-// A nil err restores normal behavior for that key.
-func (f *FakeStore) FailKey(k Key, err error) {
+// FailKey makes calls for one trace fail with err, simulating a partial outage.
+// A nil err restores normal behavior for that trace.
+func (f *FakeStore) FailKey(id pcommon.TraceID, err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err == nil {
-		delete(f.failKeys, k)
+		delete(f.failKeys, id)
 		return
 	}
-	f.failKeys[k] = err
+	f.failKeys[id] = err
 }
 
 // Kept reports whether the trace has a keep entry, and the policy that wrote it.
-func (f *FakeStore) Kept(k Key) (string, bool) {
+func (f *FakeStore) Kept(id pcommon.TraceID) (string, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	k.Tenant = SanitizeTenant(k.Tenant)
-	p, ok := f.keeps[k]
+	p, ok := f.keeps[id]
 	return p, ok
 }
 
@@ -86,29 +82,28 @@ func (f *FakeStore) Calls() FakeCalls {
 	return f.calls
 }
 
-func (f *FakeStore) errFor(k Key) error {
+func (f *FakeStore) errFor(id pcommon.TraceID) error {
 	if f.failAll != nil {
 		return f.failAll
 	}
-	return f.failKeys[k]
+	return f.failKeys[id]
 }
 
 // FirstSeen implements DecisionStore.
-func (f *FakeStore) FirstSeen(_ context.Context, keys []Key, now time.Time) []FirstSeenResult {
+func (f *FakeStore) FirstSeen(_ context.Context, ids []pcommon.TraceID, now time.Time) []FirstSeenResult {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls.FirstSeen++
-	results := make([]FirstSeenResult, len(keys))
-	for i, k := range keys {
-		if err := f.errFor(k); err != nil {
+	results := make([]FirstSeenResult, len(ids))
+	for i, id := range ids {
+		if err := f.errFor(id); err != nil {
 			results[i].Err = err
 			continue
 		}
-		k.Tenant = SanitizeTenant(k.Tenant)
-		t, ok := f.firstSeen[k]
+		t, ok := f.firstSeen[id]
 		if !ok {
 			t = now.Truncate(time.Millisecond) // Redis stores milliseconds
-			f.firstSeen[k] = t
+			f.firstSeen[id] = t
 		}
 		results[i].Time = t
 	}
@@ -122,32 +117,29 @@ func (f *FakeStore) MarkKeep(_ context.Context, reqs []KeepRequest) []error {
 	f.calls.MarkKeep++
 	errs := make([]error, len(reqs))
 	for i, r := range reqs {
-		if err := f.errFor(r.Key); err != nil {
+		if err := f.errFor(r.TraceID); err != nil {
 			errs[i] = err
 			continue
 		}
-		k := r.Key
-		k.Tenant = SanitizeTenant(k.Tenant)
-		if _, ok := f.keeps[k]; !ok {
-			f.keeps[k] = r.Policy
+		if _, ok := f.keeps[r.TraceID]; !ok {
+			f.keeps[r.TraceID] = r.Policy
 		}
 	}
 	return errs
 }
 
 // GetDecisions implements DecisionStore.
-func (f *FakeStore) GetDecisions(_ context.Context, keys []Key) []Decision {
+func (f *FakeStore) GetDecisions(_ context.Context, ids []pcommon.TraceID) []Decision {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls.GetDecisions++
-	decisions := make([]Decision, len(keys))
-	for i, k := range keys {
-		if err := f.errFor(k); err != nil {
+	decisions := make([]Decision, len(ids))
+	for i, id := range ids {
+		if err := f.errFor(id); err != nil {
 			decisions[i].Err = err
 			continue
 		}
-		k.Tenant = SanitizeTenant(k.Tenant)
-		if p, ok := f.keeps[k]; ok {
+		if p, ok := f.keeps[id]; ok {
 			decisions[i] = Decision{Keep: true, Policy: p}
 		}
 	}
@@ -155,7 +147,7 @@ func (f *FakeStore) GetDecisions(_ context.Context, keys []Key) []Decision {
 }
 
 // AllowRate implements DecisionStore.
-func (f *FakeStore) AllowRate(_ context.Context, tenant string, now time.Time) (bool, error) {
+func (f *FakeStore) AllowRate(_ context.Context, now time.Time) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls.AllowRate++
@@ -165,7 +157,7 @@ func (f *FakeStore) AllowRate(_ context.Context, tenant string, now time.Time) (
 	if f.failAll != nil {
 		return false, f.failAll
 	}
-	b := rateBucket{tenant: SanitizeTenant(tenant), window: now.UnixNano() / int64(f.rateWindow)}
+	b := now.UnixNano() / int64(f.rateWindow)
 	f.rates[b]++
 	return f.rates[b] <= f.rateLimit, nil
 }

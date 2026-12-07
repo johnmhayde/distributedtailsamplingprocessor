@@ -44,7 +44,6 @@ type traceState struct {
 	batches   ptrace.Traces
 	spanCount int64
 	sizeBytes uint64
-	tenant    string
 
 	arrival       time.Time
 	deleteElement *list.Element
@@ -435,7 +434,7 @@ func (p *distributedTailSamplingProcessor) processTrace(tb traceBatch) {
 	if t.keepPolicy == "" {
 		if name, ok := p.matchKeepPolicy(tb.rss); ok {
 			t.keepPolicy = name
-			t.keepStatus = p.enqueueKeep(store.Key{Tenant: t.tenant, TraceID: tb.id}, name)
+			t.keepStatus = p.enqueueKeep(tb.id, name)
 		}
 	}
 
@@ -446,7 +445,6 @@ func (p *distributedTailSamplingProcessor) processTrace(tb traceBatch) {
 func (p *distributedTailSamplingProcessor) newTrace(tb traceBatch) *traceState {
 	t := &traceState{
 		batches: ptrace.NewTraces(),
-		tenant:  p.tenantOf(tb.rss),
 		arrival: p.now(),
 	}
 	for _, pr := range p.probabilistic {
@@ -465,8 +463,8 @@ func (p *distributedTailSamplingProcessor) newTrace(tb traceBatch) *traceState {
 	t.batchID = p.decisionBatcher.AddToCurrentBatch(tb.id)
 	t.deleteElement = p.deleteTraceQueue.PushBack(tb.id)
 
-	key := store.Key{Tenant: t.tenant, TraceID: tb.id}
-	if !p.enqueue(ioJob{firstSeen: &key}) {
+	id := tb.id
+	if !p.enqueue(ioJob{firstSeen: &id}) {
 		// Without the shared anchor the local deadline applies.
 		p.rejected(opFirstSeen)
 	}
@@ -486,7 +484,7 @@ func (p *distributedTailSamplingProcessor) handleDecidedSpans(tb traceBatch, res
 		return
 	}
 	if name, ok := p.matchKeepPolicy(tb.rss); ok {
-		p.enqueueKeep(store.Key{Tenant: p.tenantOf(tb.rss), TraceID: tb.id}, name)
+		p.enqueueKeep(tb.id, name)
 	}
 }
 
@@ -499,27 +497,8 @@ func (p *distributedTailSamplingProcessor) matchKeepPolicy(rss ptrace.ResourceSp
 	return "", false
 }
 
-// tenantOf returns the tenant of a batch: the tenant_key attribute on the
-// resource, or else on the first span that has it.
-func (p *distributedTailSamplingProcessor) tenantOf(rss ptrace.ResourceSpans) string {
-	if p.cfg.TenantKey == "" {
-		return ""
-	}
-	if v, ok := rss.Resource().Attributes().Get(p.cfg.TenantKey); ok {
-		return v.AsString()
-	}
-	for _, ss := range rss.ScopeSpans().All() {
-		for _, s := range ss.Spans().All() {
-			if v, ok := s.Attributes().Get(p.cfg.TenantKey); ok {
-				return v.AsString()
-			}
-		}
-	}
-	return ""
-}
-
-func (p *distributedTailSamplingProcessor) enqueueKeep(key store.Key, policyName string) keepStatus {
-	if !p.enqueue(ioJob{keep: &keepJob{key: key, policy: policyName}}) {
+func (p *distributedTailSamplingProcessor) enqueueKeep(id pcommon.TraceID, policyName string) keepStatus {
+	if !p.enqueue(ioJob{keep: &keepJob{id: id, policy: policyName}}) {
 		p.rejected(opMarkKeep)
 		p.telemetry.ProcessorDistributedTailSamplingKeepWrites.Add(p.ctx, 1, attrKeepResult[resultFailed])
 		return keepFailed
@@ -627,22 +606,22 @@ func (p *distributedTailSamplingProcessor) onTick() {
 }
 
 func (p *distributedTailSamplingProcessor) requestDecisions(batch idbatcher.Batch) {
-	keys := make([]store.Key, 0, len(batch))
+	ids := make([]pcommon.TraceID, 0, len(batch))
 	for id := range batch {
 		t, ok := p.idToTrace[id]
 		if !ok || t.decision != undecided || t.deciding {
 			continue
 		}
 		t.deciding = true
-		keys = append(keys, store.Key{Tenant: t.tenant, TraceID: id})
+		ids = append(ids, id)
 	}
-	if len(keys) == 0 {
+	if len(ids) == 0 {
 		return
 	}
-	if !p.enqueue(ioJob{read: keys}) {
+	if !p.enqueue(ioJob{read: ids}) {
 		p.rejected(opGetDecisions)
-		for _, k := range keys {
-			p.decide(k.TraceID, store.Decision{Err: errQueueFull})
+		for _, id := range ids {
+			p.decide(id, store.Decision{Err: errQueueFull})
 		}
 	}
 }

@@ -105,12 +105,12 @@ All keys for a trace share a hash tag on the trace ID. A single endpoint doesn't
 
 | Key | Written by | Value | TTL |
 |-----|-----------|-------|-----|
-| `{prefix}:{tenant}:{<traceID hex>}:first_seen` | Every collector on first sight, `SET NX` | Unix ms of the first sighting | `2 × (decision_wait + decision_grace)` (E7) |
-| `{prefix}:{tenant}:{<traceID hex>}:keep` | A collector whose keep policy matched, `SET NX` | Name of the policy that kept the trace (E4) | `key_ttl` |
-| `{prefix}:rl:{tenant}:{window index}` | `INCR` before a keep write | Count of keeps in the window | `2 × window` |
+| `{prefix}:{<traceID hex>}:first_seen` | Every collector on first sight, `SET NX` | Unix ms of the first sighting | `2 × (decision_wait + decision_grace)` (E7) |
+| `{prefix}:{<traceID hex>}:keep` | A collector whose keep policy matched, `SET NX` | Name of the policy that kept the trace (E4) | `key_ttl` |
+| `{prefix}:rl:{window index}` | `INCR` before a keep write | Count of keeps in the window | `2 × window` |
 
 `{prefix}` defaults to `dts`. Only the trace ID is inside the braces, which is what makes it the
-Cluster hash tag. The tenant comes from `tenant_key` (A2, A11).
+Cluster hash tag. Keys are not partitioned any further (A20).
 
 ## 3. One-way decision (1.2)
 
@@ -203,8 +203,9 @@ The default of 5 m covers late spans well past the buffer window.
 
 ## 8. Global rate limiting (1.7)
 
-- Configured as `rate_limit.traces_per_window` per tenant per `rate_limit.window` (0 disables it).
-- Before the first `MarkKeep` for a trace: pipeline `INCR {prefix}:rl:{tenant}:{floor(now/window)}`
+- Configured as `rate_limit.traces_per_window` per `rate_limit.window` (0 disables it), shared
+  by every collector using the same Redis and `key_prefix` (A20).
+- Before the first `MarkKeep` for a trace: pipeline `INCR {prefix}:rl:{floor(now/window)}`
   and `PEXPIRE …  2×window`. If the count exceeds the limit, the keep is not written, the
   trace falls back to probabilistic, and `rate_limited_keeps` is incremented.
 - It counts **traces**, not spans. A trace already in the local decision cache, or already marked
@@ -276,13 +277,12 @@ processors:
     decision_cache:                  # same as tail_sampling
       sampled_cache_size: 100000
       non_sampled_cache_size: 100000
-    tenant_key: ""                   # attribute name; resource attributes checked first, then span attributes
     key_prefix: dts
     key_ttl: 5m                      # TTL of keep keys; must be > decision_wait + decision_grace
     read_batch_size: 1000
     redis_unavailable_behavior: keep_local   # keep_local (default) | probabilistic_only
     rate_limit:
-      traces_per_window: 0           # 0 = unlimited; per tenant
+      traces_per_window: 0           # 0 = unlimited; shared by all collectors
       window: 1s
     redis:
       endpoint: localhost:6379       # primary endpoint, never a reader or replica endpoint (A13)
@@ -308,7 +308,7 @@ processors:
 ```
 
 Differences from `tailsamplingprocessor`: the per-span `latency` (E1); the
-added `decision_grace`, `redis`, `key_*`, `tenant_key`, `rate_limit` and
+added `decision_grace`, `redis`, `key_*`, `rate_limit` and
 `redis_unavailable_behavior` fields; and the omitted `sampling_strategy`, `sample_on_first_match`,
 `block_on_overflow`, `num_shards`, `tail_storage` and `decision_wait_after_root_received`.
 Rate limiting is global, not a `rate_limiting` policy, because a policy-level limiter is
@@ -336,18 +336,17 @@ internal/metadata   mdatagen output
 
 ```go
 // internal/store: every batch method returns one result per input, in order.
-type Key struct{ Tenant string; TraceID pcommon.TraceID }
 type DecisionStore interface {
-    FirstSeen(ctx context.Context, keys []Key, now time.Time) []FirstSeenResult // {Time, Err}
-    MarkKeep(ctx context.Context, reqs []KeepRequest) []error                   // {Key, Policy}
-    GetDecisions(ctx context.Context, keys []Key) []Decision                    // {Keep, Policy, Err}
-    AllowRate(ctx context.Context, tenant string, now time.Time) (bool, error)
+    FirstSeen(ctx context.Context, ids []pcommon.TraceID, now time.Time) []FirstSeenResult // {Time, Err}
+    MarkKeep(ctx context.Context, reqs []KeepRequest) []error                              // {TraceID, Policy}
+    GetDecisions(ctx context.Context, ids []pcommon.TraceID) []Decision                    // {Keep, Policy, Err}
+    AllowRate(ctx context.Context, now time.Time) (bool, error)
     Close() error
 }
 ```
 
 Implementations: `RedisStore` (go-redis, one round trip per call, each call bounded by
 `redis.write_timeout + redis.read_timeout`) and `FakeStore` (in memory, with whole-store and
-per-key failure injection; several processors can share one to simulate a fleet).
+per-trace failure injection; several processors can share one to simulate a fleet).
 
 All time comes from an injectable clock, so tests never use `time.Sleep`.

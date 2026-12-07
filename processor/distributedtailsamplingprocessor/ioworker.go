@@ -19,14 +19,14 @@ const maxJobsPerFlush = 4096
 
 // ioJob is one unit of work for the I/O worker. Exactly one field is set.
 type ioJob struct {
-	firstSeen *store.Key
+	firstSeen *pcommon.TraceID
 	keep      *keepJob
-	read      []store.Key
+	read      []pcommon.TraceID
 	barrier   chan struct{}
 }
 
 type keepJob struct {
-	key    store.Key
+	id     pcommon.TraceID
 	policy string
 }
 
@@ -110,9 +110,9 @@ func (w *ioWorker) run(ctx context.Context) {
 func (w *ioWorker) process(ctx context.Context, batch []ioJob) ioResult {
 	var (
 		res        ioResult
-		firstSeen  []store.Key
+		firstSeen  []pcommon.TraceID
 		keepJobs   []keepJob
-		readKeys   []store.Key
+		readIDs    []pcommon.TraceID
 		readGroups int
 	)
 	for _, j := range batch {
@@ -122,7 +122,7 @@ func (w *ioWorker) process(ctx context.Context, batch []ioJob) ioResult {
 		case j.keep != nil:
 			keepJobs = append(keepJobs, *j.keep)
 		case j.read != nil:
-			readKeys = append(readKeys, j.read...)
+			readIDs = append(readIDs, j.read...)
 			readGroups++
 		case j.barrier != nil:
 			res.barriers = append(res.barriers, j.barrier)
@@ -135,7 +135,7 @@ func (w *ioWorker) process(ctx context.Context, batch []ioJob) ioResult {
 		res.firstSeen = make([]firstSeenResult, len(firstSeen))
 		failed := 0
 		for i, a := range anchors {
-			res.firstSeen[i] = firstSeenResult{id: firstSeen[i].TraceID, anchor: a.Time, err: a.Err}
+			res.firstSeen[i] = firstSeenResult{id: firstSeen[i], anchor: a.Time, err: a.Err}
 			if a.Err != nil {
 				failed++
 			}
@@ -148,13 +148,13 @@ func (w *ioWorker) process(ctx context.Context, batch []ioJob) ioResult {
 	}
 
 	// Reads come after writes, so this collector's own keeps are visible.
-	if len(readKeys) > 0 {
+	if len(readIDs) > 0 {
 		start := time.Now()
-		decisions := w.store.GetDecisions(ctx, readKeys)
-		res.reads = make([]readResult, len(readKeys))
+		decisions := w.store.GetDecisions(ctx, readIDs)
+		res.reads = make([]readResult, len(readIDs))
 		failed := 0
 		for i, d := range decisions {
-			res.reads[i] = readResult{id: readKeys[i].TraceID, decision: d}
+			res.reads[i] = readResult{id: readIDs[i], decision: d}
 			if d.Err != nil {
 				failed++
 			}
@@ -173,12 +173,12 @@ func (w *ioWorker) writeKeeps(ctx context.Context, jobs []keepJob) []keepResult 
 	allowed := make([]store.KeepRequest, 0, len(jobs))
 	allowedIdx := make([]int, 0, len(jobs))
 	for i, j := range jobs {
-		results[i].id = j.key.TraceID
+		results[i].id = j.id
 		start := time.Now()
-		ok, err := w.store.AllowRate(ctx, j.key.Tenant, now)
+		ok, err := w.store.AllowRate(ctx, now)
 		if err != nil {
 			w.observe(ctx, opAllowRate, start, 1)
-			ok = w.rateLimit.allow(j.key.Tenant, now)
+			ok = w.rateLimit.allow(now)
 		} else {
 			w.observe(ctx, opAllowRate, start, 0)
 		}
@@ -186,7 +186,7 @@ func (w *ioWorker) writeKeeps(ctx context.Context, jobs []keepJob) []keepResult 
 			results[i].status = keepRateLimited
 			continue
 		}
-		allowed = append(allowed, store.KeepRequest{Key: j.key, Policy: j.policy})
+		allowed = append(allowed, store.KeepRequest{TraceID: j.id, Policy: j.policy})
 		allowedIdx = append(allowedIdx, i)
 	}
 	if len(allowed) == 0 {
@@ -207,27 +207,27 @@ func (w *ioWorker) writeKeeps(ctx context.Context, jobs []keepJob) []keepResult 
 	return results
 }
 
-// localRateLimiter is a fixed-window counter per tenant, used only while the
-// shared limiter in Redis is unreachable. It limits this collector alone.
+// localRateLimiter is a fixed-window counter, used only while the shared
+// limiter in Redis is unreachable. It limits this collector alone.
 type localRateLimiter struct {
 	limit  int64
 	window time.Duration
-	counts map[string]int64
+	count  int64
 	cur    int64
 }
 
 func newLocalRateLimiter(limit int64, window time.Duration) *localRateLimiter {
-	return &localRateLimiter{limit: limit, window: window, counts: map[string]int64{}}
+	return &localRateLimiter{limit: limit, window: window}
 }
 
-func (l *localRateLimiter) allow(tenant string, now time.Time) bool {
+func (l *localRateLimiter) allow(now time.Time) bool {
 	if l.limit <= 0 {
 		return true
 	}
 	if w := now.UnixNano() / int64(l.window); w != l.cur {
 		l.cur = w
-		clear(l.counts)
+		l.count = 0
 	}
-	l.counts[tenant]++
-	return l.counts[tenant] <= l.limit
+	l.count++
+	return l.count <= l.limit
 }

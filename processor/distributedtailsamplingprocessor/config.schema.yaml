@@ -63,13 +63,13 @@ $defs:
         type: number
         x-customType: float64
   rate_limit_config:
-    description: RateLimitConfig caps how many traces keep policies may keep, per
-      tenant.
+    description: RateLimitConfig caps how many traces keep policies may keep, across
+      all collectors sharing the Redis instance.
     type: object
     properties:
       traces_per_window:
         description: TracesPerWindow is the maximum number of traces kept by keep
-          policies in one window, per tenant. 0 disables rate limiting.
+          policies in one window. 0 disables rate limiting.
         type: integer
         x-customType: int64
       window:
@@ -197,8 +197,3 @@ properties:
     description: RedisUnavailableBehavior selects how keep policies behave when Redis
       cannot be reached.
     $ref: redis_unavailable_behavior
-  tenant_key:
-    description: TenantKey is the name of a resource or span attribute whose value
-      scopes Redis keys and rate limits. Resource attributes are checked first. Empty
-      disables tenancy.
-    type: string

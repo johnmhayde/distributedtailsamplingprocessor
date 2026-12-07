@@ -17,8 +17,6 @@ distributed_tail_sampling:
   decision_cache:
     sampled_cache_size: 50000
     non_sampled_cache_size: 50000
-  # Resource or span attribute that scopes Redis keys and rate limits.
-  tenant_key: tenant.id
   # Prefix for every Redis key.
   key_prefix: dts-test
   # Lifetime of keep keys; must be greater than decision_wait + decision_grace.
@@ -27,7 +25,7 @@ distributed_tail_sampling:
   read_batch_size: 500
   # What keep policies do while Redis is unreachable: keep_local or probabilistic_only.
   redis_unavailable_behavior: probabilistic_only
-  # Cap on traces kept by keep policies, per tenant per window. 0 disables it.
+  # Cap on traces kept by keep policies per window, across all collectors. 0 disables it.
   rate_limit:
     traces_per_window: 100
     window: 1s

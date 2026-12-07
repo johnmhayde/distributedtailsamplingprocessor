@@ -54,7 +54,6 @@ func TestLoadConfig(t *testing.T) {
 					SampledCacheSize:    50_000,
 					NonSampledCacheSize: 50_000,
 				},
-				TenantKey:                "tenant.id",
 				KeyPrefix:                "dts-test",
 				KeyTTL:                   2 * time.Minute,
 				ReadBatchSize:            500,

@@ -151,7 +151,6 @@ type spanSpec struct {
 	spanID   uint64
 	status   ptrace.StatusCode
 	duration time.Duration
-	tenant   string
 	ts       string // incoming tracestate
 }
 
@@ -159,9 +158,6 @@ func traces(id pcommon.TraceID, specs ...spanSpec) ptrace.Traces {
 	td := ptrace.NewTraces()
 	for _, sp := range specs {
 		rs := td.ResourceSpans().AppendEmpty()
-		if sp.tenant != "" {
-			rs.Resource().Attributes().PutStr("tenant.id", sp.tenant)
-		}
 		s := rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
 		s.SetTraceID(id)
 		s.SetSpanID(uInt64ToSpanID(sp.spanID))
@@ -187,7 +183,7 @@ func TestKeepPolicyKeepsTraceAtDeadline(t *testing.T) {
 	id := uInt64ToTraceID(1)
 
 	c.consume(traces(id, healthy(1), failing(2)))
-	policyName, ok := st.Kept(store.Key{TraceID: id})
+	policyName, ok := st.Kept(id)
 	require.True(t, ok, "the keep is written on ingest, before the deadline")
 	assert.Equal(t, "errors", policyName)
 
@@ -224,10 +220,10 @@ func TestLatencyPolicyIsPerSpan(t *testing.T) {
 
 	c.consume(traces(slow, spanSpec{spanID: 1, duration: 1500 * time.Millisecond}))
 	c.consume(traces(fast, spanSpec{spanID: 2, duration: 999 * time.Millisecond}))
-	policyName, ok := st.Kept(store.Key{TraceID: slow})
+	policyName, ok := st.Kept(slow)
 	assert.True(t, ok)
 	assert.Equal(t, "slow", policyName)
-	_, ok = st.Kept(store.Key{TraceID: fast})
+	_, ok = st.Kept(fast)
 	assert.False(t, ok)
 }
 
@@ -376,7 +372,7 @@ func TestLateSpans(t *testing.T) {
 	// that have not decided yet, but this collector's spans stay dropped.
 	c.consume(traces(droppedID, failing(5)))
 	assert.Empty(t, c.forwarded(droppedID))
-	_, ok := st.Kept(store.Key{TraceID: droppedID})
+	_, ok := st.Kept(droppedID)
 	assert.True(t, ok)
 }
 
@@ -495,7 +491,7 @@ func TestRedisFailsOnlyForSomeTraces(t *testing.T) {
 
 	a.consume(traces(broken, failing(1)))
 	a.consume(traces(fine, failing(2)))
-	st.FailKey(store.Key{TraceID: broken}, errRedisDown)
+	st.FailKey(broken, errRedisDown)
 	b.consume(traces(broken, healthy(3)))
 	b.consume(traces(fine, healthy(4)))
 	for range 5 {
@@ -544,40 +540,6 @@ func TestRateLimitFallsBackToLocalLimiter(t *testing.T) {
 	}
 	assert.Len(t, c.forwarded(first), 1, "keep_local keeps the first error")
 	assert.Empty(t, c.forwarded(second), "the local limiter still caps keeps")
-}
-
-func TestTenantScopesKeys(t *testing.T) {
-	clock := newFakeClock()
-	cfg := testConfig()
-	cfg.TenantKey = "tenant.id"
-	st := store.NewFakeStore(0, time.Second)
-	c := newCollector(t, cfg, st, clock)
-	id := uInt64ToTraceID(1)
-
-	f := failing(1)
-	f.tenant = "acme"
-	c.consume(traces(id, f))
-	_, ok := st.Kept(store.Key{Tenant: "acme", TraceID: id})
-	assert.True(t, ok)
-	_, ok = st.Kept(store.Key{TraceID: id})
-	assert.False(t, ok)
-}
-
-func TestTenantFromSpanAttribute(t *testing.T) {
-	cfg := testConfig()
-	cfg.TenantKey = "tenant.id"
-	p := &distributedTailSamplingProcessor{cfg: cfg}
-
-	rs := ptrace.NewResourceSpans()
-	spans := rs.ScopeSpans().AppendEmpty().Spans()
-	spans.AppendEmpty()
-	spans.AppendEmpty().Attributes().PutStr("tenant.id", "from-span")
-	assert.Equal(t, "from-span", p.tenantOf(rs))
-
-	rs.Resource().Attributes().PutStr("tenant.id", "from-resource")
-	assert.Equal(t, "from-resource", p.tenantOf(rs))
-
-	assert.Empty(t, p.tenantOf(ptrace.NewResourceSpans()))
 }
 
 func TestEvictionForwardsKnownKeptTraces(t *testing.T) {
@@ -684,7 +646,7 @@ func TestShutdownDropsPendingTraces(t *testing.T) {
 	c.consume(traces(id, failing(1)))
 	c.shutdown()
 	assert.Empty(t, c.forwarded(id))
-	_, ok := st.Kept(store.Key{TraceID: id})
+	_, ok := st.Kept(id)
 	assert.True(t, ok, "queued keep writes are still flushed for other collectors")
 }
 
@@ -710,12 +672,12 @@ type blockingStore struct {
 	release chan struct{}
 }
 
-func (s *blockingStore) GetDecisions(ctx context.Context, keys []store.Key) []store.Decision {
+func (s *blockingStore) GetDecisions(ctx context.Context, ids []pcommon.TraceID) []store.Decision {
 	if !s.block.Load() {
-		return s.FakeStore.GetDecisions(ctx, keys)
+		return s.FakeStore.GetDecisions(ctx, ids)
 	}
 	<-ctx.Done()
-	out := make([]store.Decision, len(keys))
+	out := make([]store.Decision, len(ids))
 	for i := range out {
 		out[i].Err = ctx.Err()
 	}

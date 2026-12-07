@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
+	"go.opentelemetry.io/collector/pdata/pcommon"
 )
 
 // RedisOptions configures a Redis-backed DecisionStore.
@@ -23,7 +24,7 @@ type RedisOptions struct {
 	FirstSeenTTL time.Duration
 	// ReadBatchSize is the maximum number of keys in one MGET.
 	ReadBatchSize int
-	// RateLimit is the maximum number of kept traces per tenant per window.
+	// RateLimit is the maximum number of kept traces per window, across all collectors.
 	// 0 disables rate limiting.
 	RateLimit int64
 	// RateWindow is the length of a rate-limit window.
@@ -63,22 +64,22 @@ func (s *RedisStore) withTimeout(ctx context.Context) (context.Context, context.
 	return context.WithTimeout(ctx, s.opts.CallTimeout)
 }
 
-// FirstSeen implements DecisionStore. For each key it pipelines SET NX (with
+// FirstSeen implements DecisionStore. For each trace it pipelines SET NX (with
 // the first_seen TTL) followed by GET, so one round trip both claims the anchor
 // and returns whichever collector's anchor won.
-func (s *RedisStore) FirstSeen(ctx context.Context, keys []Key, now time.Time) []FirstSeenResult {
-	results := make([]FirstSeenResult, len(keys))
-	if len(keys) == 0 {
+func (s *RedisStore) FirstSeen(ctx context.Context, ids []pcommon.TraceID, now time.Time) []FirstSeenResult {
+	results := make([]FirstSeenResult, len(ids))
+	if len(ids) == 0 {
 		return results
 	}
 	ctx, cancel := s.withTimeout(ctx)
 	defer cancel()
 
 	nowMs := now.UnixMilli()
-	gets := make([]*redis.StringCmd, len(keys))
+	gets := make([]*redis.StringCmd, len(ids))
 	pipe := s.client.Pipeline()
-	for i, k := range keys {
-		key := s.keys.firstSeenKey(k)
+	for i, id := range ids {
+		key := s.keys.firstSeenKey(id)
 		pipe.SetNX(ctx, key, nowMs, s.opts.FirstSeenTTL)
 		gets[i] = pipe.Get(ctx, key)
 	}
@@ -108,7 +109,7 @@ func (s *RedisStore) MarkKeep(ctx context.Context, reqs []KeepRequest) []error {
 	cmds := make([]*redis.BoolCmd, len(reqs))
 	pipe := s.client.Pipeline()
 	for i, r := range reqs {
-		cmds[i] = pipe.SetNX(ctx, s.keys.keepKey(r.Key), r.Policy, s.opts.KeepTTL)
+		cmds[i] = pipe.SetNX(ctx, s.keys.keepKey(r.TraceID), r.Policy, s.opts.KeepTTL)
 	}
 	_, _ = pipe.Exec(ctx)
 
@@ -122,9 +123,9 @@ func (s *RedisStore) MarkKeep(ctx context.Context, reqs []KeepRequest) []error {
 
 // GetDecisions implements DecisionStore. Keys are read with MGET in chunks of
 // ReadBatchSize; all chunks are sent in one pipeline.
-func (s *RedisStore) GetDecisions(ctx context.Context, keys []Key) []Decision {
-	decisions := make([]Decision, len(keys))
-	if len(keys) == 0 {
+func (s *RedisStore) GetDecisions(ctx context.Context, ids []pcommon.TraceID) []Decision {
+	decisions := make([]Decision, len(ids))
+	if len(ids) == 0 {
 		return decisions
 	}
 	ctx, cancel := s.withTimeout(ctx)
@@ -134,13 +135,13 @@ func (s *RedisStore) GetDecisions(ctx context.Context, keys []Key) []Decision {
 		start int
 		cmd   *redis.SliceCmd
 	}
-	chunks := make([]chunk, 0, (len(keys)+s.opts.ReadBatchSize-1)/s.opts.ReadBatchSize)
+	chunks := make([]chunk, 0, (len(ids)+s.opts.ReadBatchSize-1)/s.opts.ReadBatchSize)
 	pipe := s.client.Pipeline()
-	for start := 0; start < len(keys); start += s.opts.ReadBatchSize {
-		end := min(start+s.opts.ReadBatchSize, len(keys))
+	for start := 0; start < len(ids); start += s.opts.ReadBatchSize {
+		end := min(start+s.opts.ReadBatchSize, len(ids))
 		names := make([]string, end-start)
 		for i := range names {
-			names[i] = s.keys.keepKey(keys[start+i])
+			names[i] = s.keys.keepKey(ids[start+i])
 		}
 		chunks = append(chunks, chunk{start: start, cmd: pipe.MGet(ctx, names...)})
 	}
@@ -163,16 +164,17 @@ func (s *RedisStore) GetDecisions(ctx context.Context, keys []Key) []Decision {
 	return decisions
 }
 
-// AllowRate implements DecisionStore with a fixed window per tenant: INCR on a
-// key named after the window, with a TTL of two windows so old keys expire.
-func (s *RedisStore) AllowRate(ctx context.Context, tenant string, now time.Time) (bool, error) {
+// AllowRate implements DecisionStore with a fixed window shared by all
+// collectors: INCR on a key named after the window, with a TTL of two windows
+// so old keys expire.
+func (s *RedisStore) AllowRate(ctx context.Context, now time.Time) (bool, error) {
 	if s.opts.RateLimit <= 0 {
 		return true, nil
 	}
 	ctx, cancel := s.withTimeout(ctx)
 	defer cancel()
 
-	key := s.keys.rateKey(tenant, now.UnixNano()/int64(s.opts.RateWindow))
+	key := s.keys.rateKey(now.UnixNano() / int64(s.opts.RateWindow))
 	pipe := s.client.Pipeline()
 	incr := pipe.Incr(ctx, key)
 	pipe.PExpire(ctx, key, 2*s.opts.RateWindow)

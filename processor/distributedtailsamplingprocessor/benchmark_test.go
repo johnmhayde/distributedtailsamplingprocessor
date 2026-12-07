@@ -102,7 +102,7 @@ func BenchmarkMarkKeep(b *testing.B) {
 			b.ResetTimer()
 			for i := range b.N {
 				for j := range reqs {
-					reqs[j] = store.KeepRequest{Key: store.Key{TraceID: uInt64ToTraceID(uint64(i*n + j))}, Policy: "errors"}
+					reqs[j] = store.KeepRequest{TraceID: uInt64ToTraceID(uint64(i*n + j)), Policy: "errors"}
 				}
 				for _, err := range s.MarkKeep(b.Context(), reqs) {
 					if err != nil {
@@ -121,19 +121,19 @@ func BenchmarkGetDecisions(b *testing.B) {
 	for _, n := range []int{1, 100, 1000, 5000} {
 		b.Run(fmt.Sprintf("batch=%d", n), func(b *testing.B) {
 			s := benchRedisStore(b)
-			keys := make([]store.Key, n)
+			ids := make([]pcommon.TraceID, n)
 			var keeps []store.KeepRequest
-			for j := range keys {
-				keys[j] = store.Key{TraceID: uInt64ToTraceID(uint64(j))}
+			for j := range ids {
+				ids[j] = uInt64ToTraceID(uint64(j))
 				if j%10 == 0 {
-					keeps = append(keeps, store.KeepRequest{Key: keys[j], Policy: "errors"})
+					keeps = append(keeps, store.KeepRequest{TraceID: ids[j], Policy: "errors"})
 				}
 			}
 			s.MarkKeep(b.Context(), keeps)
 			b.ReportAllocs()
 			b.ResetTimer()
 			for range b.N {
-				for _, d := range s.GetDecisions(b.Context(), keys) {
+				for _, d := range s.GetDecisions(b.Context(), ids) {
 					if d.Err != nil {
 						b.Fatal(d.Err)
 					}

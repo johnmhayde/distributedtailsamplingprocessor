@@ -68,9 +68,6 @@ type Config struct {
 	DropPendingTracesOnShutdown bool `mapstructure:"drop_pending_traces_on_shutdown"`
 	// DecisionCache sizes the caches of recent decisions used for late spans.
 	DecisionCache DecisionCacheConfig `mapstructure:"decision_cache"`
-	// TenantKey is the name of a resource or span attribute whose value scopes Redis
-	// keys and rate limits. Resource attributes are checked first. Empty disables tenancy.
-	TenantKey string `mapstructure:"tenant_key"`
 	// KeyPrefix is prepended to every Redis key.
 	KeyPrefix string `mapstructure:"key_prefix"`
 	// KeyTTL is the time to live of keep keys in Redis. It must be greater than
@@ -102,10 +99,11 @@ type DecisionCacheConfig struct {
 	_ struct{}
 }
 
-// RateLimitConfig caps how many traces keep policies may keep, per tenant.
+// RateLimitConfig caps how many traces keep policies may keep, across all
+// collectors sharing the Redis instance.
 type RateLimitConfig struct {
 	// TracesPerWindow is the maximum number of traces kept by keep policies in one
-	// window, per tenant. 0 disables rate limiting.
+	// window. 0 disables rate limiting.
 	TracesPerWindow int64 `mapstructure:"traces_per_window"`
 	// Window is the length of a rate-limit window.
 	Window time.Duration `mapstructure:"window"`

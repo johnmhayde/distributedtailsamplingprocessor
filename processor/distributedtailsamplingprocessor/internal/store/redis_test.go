@@ -82,24 +82,10 @@ func TestNewRedisStoreValidatesOptions(t *testing.T) {
 
 func TestKeyNames(t *testing.T) {
 	ks := keyspace{prefix: "dts"}
-	assert.Equal(t, "dts:acme:{5b8efff798038103d269b633813fc60c}:keep", ks.keepKey(Key{Tenant: "acme", TraceID: traceA}))
-	assert.Equal(t, "dts:_:{5b8efff798038103d269b633813fc60c}:first_seen", ks.firstSeenKey(Key{TraceID: traceA}))
-	assert.Equal(t, "dts:a_b__c_:{5b8efff798038103d269b633813fc60c}:keep", ks.keepKey(Key{Tenant: "a:b{}c}", TraceID: traceA}))
-	assert.Equal(t, "dts:rl:acme:42", ks.rateKey("acme", 42))
-	assert.Equal(t, "dts:rl:_:-1", ks.rateKey("", -1))
-}
-
-func TestSanitizeTenant(t *testing.T) {
-	tests := map[string]string{
-		"":         "_",
-		"acme":     "acme",
-		"a:b":      "a_b",
-		"{tag}":    "_tag_",
-		"team-ä.1": "team-ä.1",
-	}
-	for in, want := range tests {
-		assert.Equal(t, want, SanitizeTenant(in), "input %q", in)
-	}
+	assert.Equal(t, "dts:{5b8efff798038103d269b633813fc60c}:keep", ks.keepKey(traceA))
+	assert.Equal(t, "dts:{5b8efff798038103d269b633813fc60c}:first_seen", ks.firstSeenKey(traceA))
+	assert.Equal(t, "dts:rl:42", ks.rateKey(42))
+	assert.Equal(t, "dts:rl:-1", ks.rateKey(-1))
 }
 
 func TestFirstSeenFirstWriterWins(t *testing.T) {
@@ -108,21 +94,21 @@ func TestFirstSeenFirstWriterWins(t *testing.T) {
 	early := time.UnixMilli(1_700_000_000_000)
 	late := early.Add(3 * time.Second)
 
-	res := s.FirstSeen(ctx, []Key{{Tenant: "t", TraceID: traceA}}, early)
+	res := s.FirstSeen(ctx, []pcommon.TraceID{traceA}, early)
 	require.Len(t, res, 1)
 	require.NoError(t, res[0].Err)
 	assert.True(t, early.Equal(res[0].Time))
 
 	// A second collector seeing the trace later gets the original anchor,
 	// while a new trace in the same batch gets its own.
-	res = s.FirstSeen(ctx, []Key{{Tenant: "t", TraceID: traceA}, {Tenant: "t", TraceID: traceB}}, late)
+	res = s.FirstSeen(ctx, []pcommon.TraceID{traceA, traceB}, late)
 	require.Len(t, res, 2)
 	require.NoError(t, res[0].Err)
 	require.NoError(t, res[1].Err)
 	assert.True(t, early.Equal(res[0].Time))
 	assert.True(t, late.Equal(res[1].Time))
 
-	key := "dts:t:{5b8efff798038103d269b633813fc60c}:first_seen"
+	key := "dts:{5b8efff798038103d269b633813fc60c}:first_seen"
 	got, err := srv.Get(key)
 	require.NoError(t, err)
 	assert.Equal(t, "1700000000000", got)
@@ -130,7 +116,7 @@ func TestFirstSeenFirstWriterWins(t *testing.T) {
 
 	// After the TTL, a late sighting starts a new anchor.
 	srv.FastForward(65 * time.Second)
-	res = s.FirstSeen(ctx, []Key{{Tenant: "t", TraceID: traceA}}, late)
+	res = s.FirstSeen(ctx, []pcommon.TraceID{traceA}, late)
 	require.NoError(t, res[0].Err)
 	assert.True(t, late.Equal(res[0].Time))
 }
@@ -145,31 +131,25 @@ func TestMarkKeepAndGetDecisions(t *testing.T) {
 	ctx := t.Context()
 
 	errs := s.MarkKeep(ctx, []KeepRequest{
-		{Key: Key{Tenant: "t", TraceID: traceA}, Policy: "errors"},
-		{Key: Key{Tenant: "t", TraceID: traceB}, Policy: "slow"},
+		{TraceID: traceA, Policy: "errors"},
+		{TraceID: traceB, Policy: "slow"},
 	})
 	require.Equal(t, []error{nil, nil}, errs)
 
 	// A second writer does not overwrite the first policy name.
-	require.Equal(t, []error{nil}, s.MarkKeep(ctx, []KeepRequest{{Key: Key{Tenant: "t", TraceID: traceA}, Policy: "slow"}}))
+	require.Equal(t, []error{nil}, s.MarkKeep(ctx, []KeepRequest{{TraceID: traceA, Policy: "slow"}}))
 
-	key := "dts:t:{5b8efff798038103d269b633813fc60c}:keep"
+	key := "dts:{5b8efff798038103d269b633813fc60c}:keep"
 	got, err := srv.Get(key)
 	require.NoError(t, err)
 	assert.Equal(t, "errors", got)
 	assert.Equal(t, 5*time.Minute, srv.TTL(key))
 
-	decisions := s.GetDecisions(ctx, []Key{
-		{Tenant: "t", TraceID: traceA},
-		{Tenant: "t", TraceID: traceC},
-		{Tenant: "t", TraceID: traceB},
-		{Tenant: "other", TraceID: traceA},
-	})
+	decisions := s.GetDecisions(ctx, []pcommon.TraceID{traceA, traceC, traceB})
 	assert.Equal(t, []Decision{
 		{Keep: true, Policy: "errors"},
 		{},
 		{Keep: true, Policy: "slow"},
-		{},
 	}, decisions)
 }
 
@@ -185,14 +165,14 @@ func TestGetDecisionsChunksReads(t *testing.T) {
 	s, srv := newTestStore(t, opts)
 	ctx := t.Context()
 
-	keys := make([]Key, 5)
-	for i := range keys {
-		keys[i] = Key{Tenant: "t", TraceID: pcommon.TraceID{byte(i + 1)}}
+	ids := make([]pcommon.TraceID, 5)
+	for i := range ids {
+		ids[i] = pcommon.TraceID{byte(i + 1)}
 	}
-	require.Equal(t, []error{nil, nil}, s.MarkKeep(ctx, []KeepRequest{{Key: keys[1], Policy: "p1"}, {Key: keys[4], Policy: "p4"}}))
+	require.Equal(t, []error{nil, nil}, s.MarkKeep(ctx, []KeepRequest{{TraceID: ids[1], Policy: "p1"}, {TraceID: ids[4], Policy: "p4"}}))
 
 	before := srv.CommandCount()
-	decisions := s.GetDecisions(ctx, keys)
+	decisions := s.GetDecisions(ctx, ids)
 	assert.Equal(t, []Decision{{}, {Keep: true, Policy: "p1"}, {}, {}, {Keep: true, Policy: "p4"}}, decisions)
 	assert.Equal(t, 3, srv.CommandCount()-before, "five keys with a batch size of two take three MGETs")
 }
@@ -206,28 +186,23 @@ func TestAllowRate(t *testing.T) {
 	start := time.Unix(1_700_000_000, 0) // a window boundary for a 10s window
 
 	for i, want := range []bool{true, true, false, false} {
-		ok, err := s.AllowRate(ctx, "acme", start.Add(time.Duration(i)*time.Second))
+		ok, err := s.AllowRate(ctx, start.Add(time.Duration(i)*time.Second))
 		require.NoError(t, err)
 		assert.Equal(t, want, ok, "call %d", i)
 	}
 
-	// Another tenant has its own budget.
-	ok, err := s.AllowRate(ctx, "other", start)
-	require.NoError(t, err)
-	assert.True(t, ok)
-
 	// The next window starts fresh.
-	ok, err = s.AllowRate(ctx, "acme", start.Add(10*time.Second))
+	ok, err := s.AllowRate(ctx, start.Add(10*time.Second))
 	require.NoError(t, err)
 	assert.True(t, ok)
 
-	assert.Equal(t, 20*time.Second, srv.TTL("dts:rl:acme:170000000"))
+	assert.Equal(t, 20*time.Second, srv.TTL("dts:rl:170000000"))
 }
 
 func TestAllowRateDisabledSkipsRedis(t *testing.T) {
 	s, srv := newTestStore(t, testOptions())
 	before := srv.CommandCount()
-	ok, err := s.AllowRate(t.Context(), "acme", time.Now())
+	ok, err := s.AllowRate(t.Context(), time.Now())
 	require.NoError(t, err)
 	assert.True(t, ok)
 	assert.Equal(t, before, srv.CommandCount())
@@ -245,26 +220,26 @@ func TestRedisErrorsAreReportedPerKey(t *testing.T) {
 	opts.RateLimit = 10
 	s, srv := newTestStore(t, opts)
 	ctx := t.Context()
-	keys := []Key{{Tenant: "t", TraceID: traceA}, {Tenant: "t", TraceID: traceB}}
+	ids := []pcommon.TraceID{traceA, traceB}
 
 	srv.SetError("LOADING Redis is loading the dataset in memory")
 
-	for _, r := range s.FirstSeen(ctx, keys, time.Now()) {
+	for _, r := range s.FirstSeen(ctx, ids, time.Now()) {
 		assert.ErrorContains(t, r.Err, "LOADING")
 	}
-	for _, err := range s.MarkKeep(ctx, []KeepRequest{{Key: keys[0], Policy: "p"}, {Key: keys[1], Policy: "p"}}) {
+	for _, err := range s.MarkKeep(ctx, []KeepRequest{{TraceID: ids[0], Policy: "p"}, {TraceID: ids[1], Policy: "p"}}) {
 		assert.ErrorContains(t, err, "LOADING")
 	}
-	for _, d := range s.GetDecisions(ctx, keys) {
+	for _, d := range s.GetDecisions(ctx, ids) {
 		assert.False(t, d.Keep)
 		assert.ErrorContains(t, d.Err, "LOADING")
 	}
-	_, err := s.AllowRate(ctx, "t", time.Now())
+	_, err := s.AllowRate(ctx, time.Now())
 	assert.ErrorContains(t, err, "LOADING")
 
 	// Recovery: the same store works again once Redis does.
 	srv.SetError("")
-	for _, r := range s.FirstSeen(ctx, keys, time.Now()) {
+	for _, r := range s.FirstSeen(ctx, ids, time.Now()) {
 		assert.NoError(t, r.Err)
 	}
 }
@@ -272,10 +247,10 @@ func TestRedisErrorsAreReportedPerKey(t *testing.T) {
 func TestFirstSeenPartialFailure(t *testing.T) {
 	s, srv := newTestStore(t, testOptions())
 	// A key holding the wrong type makes only that key's commands fail.
-	_, err := srv.Lpush("dts:t:{5b8efff798038103d269b633813fc60c}:first_seen", "x")
+	_, err := srv.Lpush("dts:{5b8efff798038103d269b633813fc60c}:first_seen", "x")
 	require.NoError(t, err)
 
-	res := s.FirstSeen(t.Context(), []Key{{Tenant: "t", TraceID: traceA}, {Tenant: "t", TraceID: traceB}}, time.Now())
+	res := s.FirstSeen(t.Context(), []pcommon.TraceID{traceA, traceB}, time.Now())
 	assert.ErrorContains(t, res[0].Err, "WRONGTYPE")
 	assert.NoError(t, res[1].Err)
 	assert.False(t, res[1].Time.IsZero())
@@ -284,16 +259,16 @@ func TestFirstSeenPartialFailure(t *testing.T) {
 func TestConnectionLossAndRecovery(t *testing.T) {
 	s, srv := newTestStore(t, testOptions())
 	ctx := t.Context()
-	key := Key{Tenant: "t", TraceID: traceA}
-	require.Equal(t, []error{nil}, s.MarkKeep(ctx, []KeepRequest{{Key: key, Policy: "errors"}}))
+	id := traceA
+	require.Equal(t, []error{nil}, s.MarkKeep(ctx, []KeepRequest{{TraceID: id, Policy: "errors"}}))
 
 	srv.Close()
-	d := s.GetDecisions(ctx, []Key{key})
+	d := s.GetDecisions(ctx, []pcommon.TraceID{id})
 	require.Error(t, d[0].Err)
 	assert.False(t, d[0].Keep)
 
 	require.NoError(t, srv.Restart())
-	d = s.GetDecisions(ctx, []Key{key})
+	d = s.GetDecisions(ctx, []pcommon.TraceID{id})
 	require.NoError(t, d[0].Err)
 	assert.True(t, d[0].Keep, "the keep written before the outage is still readable")
 }
@@ -360,13 +335,13 @@ func TestCallTimeout(t *testing.T) {
 	t.Cleanup(func() { _ = s.Close() })
 
 	ctx := t.Context()
-	key := Key{Tenant: "t", TraceID: traceA}
+	id := traceA
 	calls := map[string]func() error{
-		"FirstSeen":    func() error { return s.FirstSeen(ctx, []Key{key}, time.Now())[0].Err },
-		"MarkKeep":     func() error { return s.MarkKeep(ctx, []KeepRequest{{Key: key, Policy: "p"}})[0] },
-		"GetDecisions": func() error { return s.GetDecisions(ctx, []Key{key})[0].Err },
+		"FirstSeen":    func() error { return s.FirstSeen(ctx, []pcommon.TraceID{id}, time.Now())[0].Err },
+		"MarkKeep":     func() error { return s.MarkKeep(ctx, []KeepRequest{{TraceID: id, Policy: "p"}})[0] },
+		"GetDecisions": func() error { return s.GetDecisions(ctx, []pcommon.TraceID{id})[0].Err },
 		"AllowRate": func() error {
-			_, err := s.AllowRate(ctx, "t", time.Now())
+			_, err := s.AllowRate(ctx, time.Now())
 			return err
 		},
 		"Ping": func() error { return s.Ping(ctx) },
