@@ -159,11 +159,11 @@ func (f *FakeStore) AllowRate(_ context.Context, tenant string, now time.Time) (
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls.AllowRate++
+	if f.rateLimit <= 0 {
+		return true, nil // like RedisStore, a disabled limit never contacts Redis
+	}
 	if f.failAll != nil {
 		return false, f.failAll
-	}
-	if f.rateLimit <= 0 {
-		return true, nil
 	}
 	b := rateBucket{tenant: SanitizeTenant(tenant), window: now.UnixNano() / int64(f.rateWindow)}
 	f.rates[b]++

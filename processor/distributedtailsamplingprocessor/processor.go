@@ -20,6 +20,7 @@ import (
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/sampling"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/processor/distributedtailsamplingprocessor/internal/idbatcher"
+	"github.com/open-telemetry/opentelemetry-collector-contrib/processor/distributedtailsamplingprocessor/internal/metadata"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/processor/distributedtailsamplingprocessor/internal/policy"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/processor/distributedtailsamplingprocessor/internal/store"
 )
@@ -57,6 +58,9 @@ type traceState struct {
 	probPolicy    string
 	probThreshold sampling.Threshold
 
+	// lateArrival is set when this collector first saw the trace after its
+	// shared deadline had already passed.
+	lateArrival bool
 	// deciding is set while the shared decision is being read.
 	deciding  bool
 	decision  decision
@@ -66,27 +70,30 @@ type traceState struct {
 // knownKept reports whether the trace will be kept whatever other collectors
 // do: a keep policy matched here and its keep was (or will be) recorded, or
 // the probabilistic policy keeps it.
-func (t *traceState) knownKept(behavior RedisUnavailableBehavior) (string, sampling.Threshold, bool) {
+func (t *traceState) knownKept(behavior RedisUnavailableBehavior) (policyName, source string, th sampling.Threshold, ok bool) {
 	switch t.keepStatus {
 	case keepPending, keepWritten:
-		return t.keepPolicy, sampling.AlwaysSampleThreshold, true
+		return t.keepPolicy, sourceLocalKeep, sampling.AlwaysSampleThreshold, true
 	case keepFailed:
 		if behavior == KeepLocal {
-			return t.keepPolicy, sampling.AlwaysSampleThreshold, true
+			return t.keepPolicy, sourceLocalKeep, sampling.AlwaysSampleThreshold, true
 		}
 	}
 	if t.probPolicy != "" {
-		return t.probPolicy, t.probThreshold, true
+		return t.probPolicy, sourceProbabilistic, t.probThreshold, true
 	}
-	return "", sampling.Threshold{}, false
+	return "", sourceNone, sampling.Threshold{}, false
 }
 
 type distributedTailSamplingProcessor struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	set          processor.Settings
-	logger       *zap.Logger
+	set       processor.Settings
+	logger    *zap.Logger
+	telemetry *metadata.TelemetryBuilder
+	// trigger is recorded on decisions: deadline, or shutdown once stopping.
+	trigger      string
 	cfg          *Config
 	nextConsumer consumer.Traces
 
@@ -160,9 +167,16 @@ func newDistributedTailSamplingProcessor(set processor.Settings, cfg *Config, ne
 	if err != nil {
 		return nil, err
 	}
+	tb, err := metadata.NewTelemetryBuilder(set.TelemetrySettings)
+	if err != nil {
+		return nil, err
+	}
 	p := &distributedTailSamplingProcessor{
 		set:              set,
 		logger:           set.Logger,
+		telemetry:        tb,
+		trigger:          triggerDeadline,
+		ctx:              context.Background(),
 		cfg:              cfg,
 		nextConsumer:     next,
 		keepPolicies:     keep,
@@ -262,6 +276,7 @@ func (p *distributedTailSamplingProcessor) Start(ctx context.Context, _ componen
 		results:   p.ioResults,
 		now:       p.now,
 		rateLimit: newLocalRateLimiter(p.cfg.RateLimit.TracesPerWindow, p.cfg.RateLimit.Window),
+		telemetry: p.telemetry,
 	}
 	go w.run(ioCtx)
 
@@ -274,6 +289,7 @@ func (p *distributedTailSamplingProcessor) Start(ctx context.Context, _ componen
 // dropped, with drop_pending_traces_on_shutdown) before it returns. If ctx
 // ends first, outstanding store calls are cancelled so shutdown completes.
 func (p *distributedTailSamplingProcessor) Shutdown(ctx context.Context) error {
+	defer p.telemetry.Shutdown()
 	if p.doneChan == nil {
 		return nil
 	}
@@ -386,7 +402,7 @@ func (p *distributedTailSamplingProcessor) iter(tickChan <-chan time.Time, workC
 // processTrace handles the spans of one trace from one incoming batch.
 func (p *distributedTailSamplingProcessor) processTrace(tb traceBatch) {
 	if d, isKept, found := p.cache.lookup(tb.id); found {
-		p.handleDecidedSpans(tb, isKept, d.threshold)
+		p.handleDecidedSpans(tb, resolutionDecisionCache, isKept, d.threshold)
 		return
 	}
 
@@ -400,7 +416,7 @@ func (p *distributedTailSamplingProcessor) processTrace(tb traceBatch) {
 
 	if t.decision != undecided {
 		// Decided, but the decision cache is disabled or has forgotten it.
-		p.handleDecidedSpans(tb, t.decision == kept, t.threshold)
+		p.handleDecidedSpans(tb, resolutionDecidedTrace, t.decision == kept, t.threshold)
 		return
 	}
 
@@ -409,6 +425,7 @@ func (p *distributedTailSamplingProcessor) processTrace(tb traceBatch) {
 		t.sizeBytes += uint64(m.ResourceSpansSize(tb.rss))
 		if t.sizeBytes > p.cfg.MaximumTraceSizeBytes {
 			p.logger.Debug("Dropping trace larger than maximum_trace_size_bytes", zap.Stringer("id", tb.id))
+			p.telemetry.ProcessorDistributedTailSamplingTracesDroppedTooLarge.Add(p.ctx, 1)
 			p.decisionBatcher.RemoveFromBatch(tb.id, t.batchID)
 			p.releaseDropped(tb.id, t)
 			return
@@ -444,13 +461,14 @@ func (p *distributedTailSamplingProcessor) newTrace(tb traceBatch) *traceState {
 		}
 	}
 	p.idToTrace[tb.id] = t
+	p.telemetry.ProcessorDistributedTailSamplingNewTraceIDReceived.Add(p.ctx, 1)
 	t.batchID = p.decisionBatcher.AddToCurrentBatch(tb.id)
 	t.deleteElement = p.deleteTraceQueue.PushBack(tb.id)
 
 	key := store.Key{Tenant: t.tenant, TraceID: tb.id}
 	if !p.enqueue(ioJob{firstSeen: &key}) {
 		// Without the shared anchor the local deadline applies.
-		p.noteRedisFailure(errQueueFull)
+		p.rejected(opFirstSeen)
 	}
 	return t
 }
@@ -458,11 +476,12 @@ func (p *distributedTailSamplingProcessor) newTrace(tb traceBatch) *traceState {
 // handleDecidedSpans forwards or drops spans of a trace that is already
 // decided. A keep-worthy span on a dropped trace still records a keep, so
 // collectors that have not decided yet can keep their parts.
-func (p *distributedTailSamplingProcessor) handleDecidedSpans(tb traceBatch, isKept bool, th sampling.Threshold) {
+func (p *distributedTailSamplingProcessor) handleDecidedSpans(tb traceBatch, resolution string, isKept bool, th sampling.Threshold) {
+	p.telemetry.ProcessorDistributedTailSamplingLateSpans.Add(p.ctx, tb.spanCount, attrLateSpans(resolution, isKept))
 	if isKept {
 		td := ptrace.NewTraces()
 		appendToTraces(td, tb.rss)
-		policy.WriteEffectiveThreshold(td, th, func() {})
+		policy.WriteEffectiveThreshold(td, th, p.countUnparseable)
 		p.forwardSpans(td)
 		return
 	}
@@ -501,7 +520,8 @@ func (p *distributedTailSamplingProcessor) tenantOf(rss ptrace.ResourceSpans) st
 
 func (p *distributedTailSamplingProcessor) enqueueKeep(key store.Key, policyName string) keepStatus {
 	if !p.enqueue(ioJob{keep: &keepJob{key: key, policy: policyName}}) {
-		p.noteRedisFailure(errQueueFull)
+		p.rejected(opMarkKeep)
+		p.telemetry.ProcessorDistributedTailSamplingKeepWrites.Add(p.ctx, 1, attrKeepResult[resultFailed])
 		return keepFailed
 	}
 	return keepPending
@@ -586,7 +606,10 @@ func (p *distributedTailSamplingProcessor) evict(id pcommon.TraceID) {
 	}
 	if t.decision == undecided {
 		p.decisionBatcher.RemoveFromBatch(id, t.batchID)
-		if name, th, ok := t.knownKept(p.cfg.RedisUnavailableBehavior); ok {
+		name, source, th, ok := t.knownKept(p.cfg.RedisUnavailableBehavior)
+		p.telemetry.ProcessorDistributedTailSamplingTracesEvicted.Add(p.ctx, 1, attrSampled(ok))
+		p.recordDecision(ok, source, name, triggerEviction)
+		if ok {
 			p.logger.Debug("Evicting trace known to be kept", zap.Stringer("id", id), zap.String("policy", name))
 			p.releaseKept(id, t, name, th)
 		} else {
@@ -598,6 +621,7 @@ func (p *distributedTailSamplingProcessor) evict(id pcommon.TraceID) {
 
 // onTick starts the decision for every trace whose deadline has passed.
 func (p *distributedTailSamplingProcessor) onTick() {
+	p.telemetry.ProcessorDistributedTailSamplingTracesOnMemory.Record(p.ctx, int64(len(p.idToTrace)))
 	batch, _ := p.decisionBatcher.CloseCurrentAndTakeFirstBatch()
 	p.requestDecisions(batch)
 }
@@ -616,7 +640,7 @@ func (p *distributedTailSamplingProcessor) requestDecisions(batch idbatcher.Batc
 		return
 	}
 	if !p.enqueue(ioJob{read: keys}) {
-		p.noteRedisFailure(errQueueFull)
+		p.rejected(opGetDecisions)
 		for _, k := range keys {
 			p.decide(k.TraceID, store.Decision{Err: errQueueFull})
 		}
@@ -631,7 +655,13 @@ func (p *distributedTailSamplingProcessor) applyResult(res ioResult) {
 		if t, ok := p.idToTrace[r.id]; ok && t.keepStatus == keepPending {
 			t.keepStatus = r.status
 		}
-		if r.status == keepFailed {
+		switch r.status {
+		case keepWritten:
+			p.telemetry.ProcessorDistributedTailSamplingKeepWrites.Add(p.ctx, 1, attrKeepResult[resultWritten])
+		case keepRateLimited:
+			p.telemetry.ProcessorDistributedTailSamplingKeepWrites.Add(p.ctx, 1, attrKeepResult[resultRateLimited])
+		case keepFailed:
+			p.telemetry.ProcessorDistributedTailSamplingKeepWrites.Add(p.ctx, 1, attrKeepResult[resultFailed])
 			p.noteRedisFailure(errors.New("keep write failed"))
 		}
 	}
@@ -656,7 +686,11 @@ func (p *distributedTailSamplingProcessor) applyAnchor(r firstSeenResult) {
 	if !ok || t.decision != undecided || t.deciding {
 		return
 	}
-	remaining := r.anchor.Add(p.cfg.DecisionWait + p.cfg.DecisionGrace).Sub(p.now())
+	deadline := r.anchor.Add(p.cfg.DecisionWait + p.cfg.DecisionGrace)
+	if !t.arrival.Before(deadline) {
+		t.lateArrival = true
+	}
+	remaining := deadline.Sub(p.now())
 	var ticks uint64
 	if remaining > 0 {
 		ticks = uint64((remaining + p.tickerFrequency - 1) / p.tickerFrequency)
@@ -679,17 +713,50 @@ func (p *distributedTailSamplingProcessor) decide(id pcommon.TraceID, d store.De
 		p.noteRedisSuccess()
 	}
 
+	var (
+		source, name string
+		th           sampling.Threshold
+	)
 	switch {
 	case d.Err == nil && d.Keep:
-		p.releaseKept(id, t, d.Policy, sampling.AlwaysSampleThreshold)
+		source, name, th = sourceRedisKeep, d.Policy, sampling.AlwaysSampleThreshold
 	case t.keepStatus == keepFailed && p.cfg.RedisUnavailableBehavior == KeepLocal,
 		d.Err != nil && p.cfg.RedisUnavailableBehavior == KeepLocal && (t.keepStatus == keepPending || t.keepStatus == keepWritten):
-		p.releaseKept(id, t, t.keepPolicy, sampling.AlwaysSampleThreshold)
+		source, name, th = sourceLocalKeep, t.keepPolicy, sampling.AlwaysSampleThreshold
 	case t.probPolicy != "":
-		p.releaseKept(id, t, t.probPolicy, t.probThreshold)
+		source, name, th = sourceProbabilistic, t.probPolicy, t.probThreshold
 	default:
+		source = sourceNone
+	}
+	isKept := source != sourceNone
+
+	p.recordDecision(isKept, source, name, p.trigger)
+	if d.Err != nil {
+		p.telemetry.ProcessorDistributedTailSamplingDecisionsRedisUnavailable.Add(p.ctx, 1, attrSampled(isKept))
+	}
+	if t.lateArrival {
+		p.telemetry.ProcessorDistributedTailSamplingLateSpans.Add(p.ctx, t.spanCount, attrLateSpans(resolutionRedis, isKept))
+	}
+	if isKept {
+		p.releaseKept(id, t, name, th)
+	} else {
 		p.releaseDropped(id, t)
 	}
+}
+
+func (p *distributedTailSamplingProcessor) recordDecision(isKept bool, source, policyName, trigger string) {
+	p.telemetry.ProcessorDistributedTailSamplingGlobalCountTracesSampled.Add(p.ctx, 1, attrGlobal(isKept))
+	p.telemetry.ProcessorDistributedTailSamplingDecisions.Add(p.ctx, 1, attrDecision(isKept, source, policyName, trigger))
+}
+
+// rejected counts a store operation refused because the I/O queue was full.
+func (p *distributedTailSamplingProcessor) rejected(op string) {
+	p.telemetry.ProcessorDistributedTailSamplingRedisJobsRejected.Add(p.ctx, 1, attrOperation[op])
+	p.noteRedisFailure(errQueueFull)
+}
+
+func (p *distributedTailSamplingProcessor) countUnparseable() {
+	p.telemetry.ProcessorDistributedTailSamplingCountSpansWithUnparseableTracestate.Add(p.ctx, 1)
 }
 
 // releaseKept forwards a kept trace's spans with the effective threshold and
@@ -697,7 +764,7 @@ func (p *distributedTailSamplingProcessor) decide(id pcommon.TraceID, d store.De
 func (p *distributedTailSamplingProcessor) releaseKept(id pcommon.TraceID, t *traceState, policyName string, th sampling.Threshold) {
 	t.decision = kept
 	t.threshold = th
-	policy.WriteEffectiveThreshold(t.batches, th, func() {})
+	policy.WriteEffectiveThreshold(t.batches, th, p.countUnparseable)
 	p.forwardSpans(t.batches)
 	t.batches = ptrace.NewTraces()
 	if p.cache.recordKept(id, cachedDecision{policy: policyName, threshold: th}) {
@@ -740,6 +807,7 @@ func (p *distributedTailSamplingProcessor) forwardSpans(td ptrace.Traces) {
 // decided with one final read (or dropped, with
 // drop_pending_traces_on_shutdown), after which the I/O worker is drained.
 func (p *distributedTailSamplingProcessor) shutdownPending() {
+	p.trigger = triggerShutdown
 	p.decisionBatcher.Stop()
 	if !p.cfg.DropPendingTracesOnShutdown {
 		for {
@@ -757,6 +825,7 @@ func (p *distributedTailSamplingProcessor) shutdownPending() {
 	if p.cfg.DropPendingTracesOnShutdown {
 		for id, t := range p.idToTrace {
 			if t.decision == undecided {
+				p.recordDecision(false, sourceNone, "", triggerShutdown)
 				p.releaseDropped(id, t)
 			}
 		}

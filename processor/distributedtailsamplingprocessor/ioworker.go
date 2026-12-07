@@ -9,6 +9,7 @@ import (
 
 	"go.opentelemetry.io/collector/pdata/pcommon"
 
+	"github.com/open-telemetry/opentelemetry-collector-contrib/processor/distributedtailsamplingprocessor/internal/metadata"
 	"github.com/open-telemetry/opentelemetry-collector-contrib/processor/distributedtailsamplingprocessor/internal/store"
 )
 
@@ -74,6 +75,15 @@ type ioWorker struct {
 	results   chan<- ioResult
 	now       func() time.Time
 	rateLimit *localRateLimiter
+	telemetry *metadata.TelemetryBuilder
+}
+
+// observe records how long one store call took and how many of its traces failed.
+func (w *ioWorker) observe(ctx context.Context, op string, start time.Time, failed int) {
+	w.telemetry.ProcessorDistributedTailSamplingRedisOperationDuration.Record(ctx, time.Since(start).Microseconds(), attrOperation[op])
+	if failed > 0 {
+		w.telemetry.ProcessorDistributedTailSamplingRedisErrors.Add(ctx, int64(failed), attrOperation[op])
+	}
 }
 
 // run processes jobs until the jobs channel is closed, then closes results.
@@ -120,11 +130,17 @@ func (w *ioWorker) process(ctx context.Context, batch []ioJob) ioResult {
 	}
 
 	if len(firstSeen) > 0 {
+		start := time.Now()
 		anchors := w.store.FirstSeen(ctx, firstSeen, w.now())
 		res.firstSeen = make([]firstSeenResult, len(firstSeen))
+		failed := 0
 		for i, a := range anchors {
 			res.firstSeen[i] = firstSeenResult{id: firstSeen[i].TraceID, anchor: a.Time, err: a.Err}
+			if a.Err != nil {
+				failed++
+			}
 		}
+		w.observe(ctx, opFirstSeen, start, failed)
 	}
 
 	if len(keepJobs) > 0 {
@@ -133,11 +149,17 @@ func (w *ioWorker) process(ctx context.Context, batch []ioJob) ioResult {
 
 	// Reads come after writes, so this collector's own keeps are visible.
 	if len(readKeys) > 0 {
+		start := time.Now()
 		decisions := w.store.GetDecisions(ctx, readKeys)
 		res.reads = make([]readResult, len(readKeys))
+		failed := 0
 		for i, d := range decisions {
 			res.reads[i] = readResult{id: readKeys[i].TraceID, decision: d}
+			if d.Err != nil {
+				failed++
+			}
 		}
+		w.observe(ctx, opGetDecisions, start, failed)
 	}
 	return res
 }
@@ -152,9 +174,13 @@ func (w *ioWorker) writeKeeps(ctx context.Context, jobs []keepJob) []keepResult 
 	allowedIdx := make([]int, 0, len(jobs))
 	for i, j := range jobs {
 		results[i].id = j.key.TraceID
+		start := time.Now()
 		ok, err := w.store.AllowRate(ctx, j.key.Tenant, now)
 		if err != nil {
+			w.observe(ctx, opAllowRate, start, 1)
 			ok = w.rateLimit.allow(j.key.Tenant, now)
+		} else {
+			w.observe(ctx, opAllowRate, start, 0)
 		}
 		if !ok {
 			results[i].status = keepRateLimited
@@ -166,14 +192,18 @@ func (w *ioWorker) writeKeeps(ctx context.Context, jobs []keepJob) []keepResult 
 	if len(allowed) == 0 {
 		return results
 	}
+	start := time.Now()
 	errs := w.store.MarkKeep(ctx, allowed)
+	failed := 0
 	for k, err := range errs {
 		if err != nil {
 			results[allowedIdx[k]].status = keepFailed
+			failed++
 		} else {
 			results[allowedIdx[k]].status = keepWritten
 		}
 	}
+	w.observe(ctx, opMarkKeep, start, failed)
 	return results
 }
 

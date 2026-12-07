@@ -18,6 +18,7 @@ import (
 	"go.opentelemetry.io/collector/consumer/consumertest"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/ptrace"
+	"go.opentelemetry.io/collector/processor"
 	"go.opentelemetry.io/collector/processor/processortest"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/pkg/sampling"
@@ -72,9 +73,14 @@ func testConfig() *Config {
 
 func newCollector(t *testing.T, cfg *Config, st store.DecisionStore, clock *fakeClock) *collector {
 	t.Helper()
+	return newCollectorWithSettings(t, processortest.NewNopSettings(metadata.Type), cfg, st, clock)
+}
+
+func newCollectorWithSettings(t *testing.T, set processor.Settings, cfg *Config, st store.DecisionStore, clock *fakeClock) *collector {
+	t.Helper()
 	require.NoError(t, cfg.Validate())
 	sink := new(consumertest.TracesSink)
-	p, err := newDistributedTailSamplingProcessor(processortest.NewNopSettings(metadata.Type), cfg, sink,
+	p, err := newDistributedTailSamplingProcessor(set, cfg, sink,
 		withStore(st), withClock(clock.Now), withManualTicks())
 	require.NoError(t, err)
 	require.NoError(t, p.Start(t.Context(), componenttest.NewNopHost()))
@@ -799,7 +805,7 @@ func TestKnownKept(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			name, th, ok := tt.state.knownKept(tt.behavior)
+			name, _, th, ok := tt.state.knownKept(tt.behavior)
 			assert.Equal(t, tt.wantOK, ok)
 			assert.Equal(t, tt.wantPolicy, name)
 			assert.Equal(t, tt.wantTh, th)

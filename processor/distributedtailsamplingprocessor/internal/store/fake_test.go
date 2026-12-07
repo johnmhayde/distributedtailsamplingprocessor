@@ -51,6 +51,14 @@ func TestFakeStoreMatchesRedisSemantics(t *testing.T) {
 	assert.NoError(t, f.Close())
 }
 
+func TestFakeStoreDisabledRateLimitIgnoresFailures(t *testing.T) {
+	f := NewFakeStore(0, time.Second)
+	f.FailAll(errors.New("redis down"))
+	ok, err := f.AllowRate(t.Context(), "t", time.Now())
+	assert.NoError(t, err)
+	assert.True(t, ok)
+}
+
 func TestFakeStoreRateLimit(t *testing.T) {
 	f := NewFakeStore(2, 10*time.Second)
 	start := time.Unix(1_700_000_000, 0)
