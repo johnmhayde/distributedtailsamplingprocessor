@@ -224,6 +224,7 @@ processor/cardinalityguardianprocessor
 processor/coralogixprocessor
 processor/cumulativetodeltaprocessor
 processor/deltatorateprocessor
+processor/distributedtailsamplingprocessor
 processor/drainprocessor
 processor/filterprocessor
 processor/genainormalizerprocessor

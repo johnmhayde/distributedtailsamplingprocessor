@@ -1,0 +1,58 @@
+distributed_tail_sampling:
+  # How long after a trace is first seen (by any collector) to wait before deciding.
+  decision_wait: 10s
+  # Extra time for keep writes to propagate and for clock skew between collectors.
+  decision_grace: 1s
+  # Maximum number of traces buffered in memory.
+  num_traces: 100000
+  # Used to pre-size internal data structures.
+  expected_new_traces_per_sec: 1000
+  # Decide buffered traces immediately on shutdown (false) or drop them (true).
+  drop_pending_traces_on_shutdown: false
+  # Caches of recent decisions, used for spans that arrive after their trace was decided.
+  decision_cache:
+    sampled_cache_size: 50000
+    non_sampled_cache_size: 50000
+  # Resource or span attribute that scopes Redis keys and rate limits.
+  tenant_key: tenant.id
+  # Prefix for every Redis key.
+  key_prefix: dts-test
+  # Lifetime of keep keys; must be greater than decision_wait + decision_grace.
+  key_ttl: 2m
+  # Maximum number of keys read from Redis in one request.
+  read_batch_size: 500
+  # What keep policies do while Redis is unreachable: keep_local or probabilistic_only.
+  redis_unavailable_behavior: probabilistic_only
+  # Cap on traces kept by keep policies, per tenant per window. 0 disables it.
+  rate_limit:
+    traces_per_window: 100
+    window: 1s
+  redis:
+    # Redis primary endpoint (never a reader or replica endpoint).
+    endpoint: redis.example.com:6379
+    username: collector
+    password: secret
+    db: 2
+    tls:
+      insecure: false
+      ca_file: /etc/ssl/redis-ca.pem
+    dial_timeout: 2s
+    read_timeout: 100ms
+    write_timeout: 150ms
+    pool_size: 20
+  # A trace is kept if any policy keeps it; otherwise it is dropped.
+  policies:
+    - name: errors
+      type: status_code
+      status_code:
+        status_codes: [ERROR]
+    - name: slow-spans
+      type: latency
+      latency:
+        threshold_ms: 2000
+        upper_threshold_ms: 0
+    - name: baseline
+      type: probabilistic
+      probabilistic:
+        hash_salt: my-salt
+        sampling_percentage: 5

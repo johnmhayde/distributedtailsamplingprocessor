@@ -1,0 +1,17 @@
+type: distributed_tail_sampling
+display_name: Distributed Tail Sampling Processor
+description: |
+  The Distributed Tail Sampling Processor lets several collectors reach one consistent
+  keep or drop decision per trace without a load-balancing exporter tier. Span data stays
+  in each collector's memory; only keep decisions are shared, through Redis.
+
+status:
+  class: processor
+  stability:
+    development: [traces]
+  distributions: []
+  codeowners:
+    active: [johnmhayde]
+
+tests:
+  skip_context_propagation: true

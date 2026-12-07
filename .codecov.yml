@@ -625,6 +625,10 @@ component_management:
     name: processor_deltatorate
     paths:
     - processor/deltatorateprocessor/**
+  - component_id: processor_distributedtailsampling
+    name: processor_distributedtailsampling
+    paths:
+    - processor/distributedtailsamplingprocessor/**
   - component_id: processor_drain
     name: processor_drain
     paths:
