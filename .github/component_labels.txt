@@ -194,6 +194,7 @@ processor/coralogixprocessor processor/coralogix
 processor/cumulativetodeltaprocessor processor/cumulativetodelta
 processor/deltatocumulativeprocessor processor/deltatocumulative
 processor/deltatorateprocessor processor/deltatorate
+processor/distributedtailsamplingprocessor processor/distributedtailsampling
 processor/drainprocessor processor/drain
 processor/filterprocessor processor/filter
 processor/genainormalizerprocessor processor/genainormalizer

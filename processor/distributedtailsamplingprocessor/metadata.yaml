@@ -1,0 +1,174 @@
+type: distributed_tail_sampling
+display_name: Distributed Tail Sampling Processor
+description: |
+  The Distributed Tail Sampling Processor lets several collectors reach one consistent
+  keep or drop decision per trace without a load-balancing exporter tier. Span data stays
+  in each collector's memory; only keep decisions are shared, through Redis.
+
+status:
+  class: processor
+  stability:
+    development: [traces]
+  distributions: []
+  codeowners:
+    active: [johnmhayde]
+
+tests:
+  skip_context_propagation: true
+  config:
+    # Port 0 never accepts connections, so generated tests cannot touch a
+    # local Redis; the processor runs as if Redis were unreachable.
+    redis:
+      endpoint: 127.0.0.1:0
+    policies:
+      - name: errors
+        type: status_code
+        status_code:
+          status_codes: [ERROR]
+
+attributes:
+  decision:
+    description: The sampling decision.
+    type: string
+    enum: [sampled, not_sampled]
+  decision_source:
+    description: What decided the trace. redis_keep is a keep read from Redis, recorded by any collector. local_keep is a keep policy that matched on this collector, used without reading Redis (Redis unavailable under keep_local, or the trace was evicted). probabilistic is the probabilistic policy. none means nothing kept the trace.
+    type: string
+    enum: [redis_keep, local_keep, probabilistic, none]
+  operation:
+    description: The decision store operation.
+    type: string
+    enum: [first_seen, mark_keep, get_decisions, allow_rate]
+  policy:
+    description: Name of the policy that kept the trace; empty when the trace was not kept.
+    type: string
+  resolution:
+    description: How a late span was resolved. decision_cache is a hit in the decision cache, decided_trace is a decided trace still held in memory, redis is a span for a trace this collector had not seen whose shared deadline had already passed, so the shared decision was read at the next tick.
+    type: string
+    enum: [decision_cache, decided_trace, redis]
+  result:
+    description: Outcome of writing a keep to Redis.
+    type: string
+    enum: [written, rate_limited, failed]
+  sampled:
+    description: Whether the trace was kept.
+    type: bool
+  trigger:
+    description: What triggered the decision.
+    type: string
+    enum: [deadline, eviction, shutdown]
+
+telemetry:
+  metrics:
+    processor_distributed_tail_sampling_count_spans_with_unparseable_tracestate:
+      description: Number of spans whose tracestate could not be parsed while writing the effective `th`; their tracestate is left unchanged.
+      stability: development
+      unit: "{spans}"
+      enabled: true
+      sum:
+        value_type: int
+        monotonic: true
+    processor_distributed_tail_sampling_decisions:
+      description: Number of traces decided, by what decided them, the policy that kept them and what triggered the decision.
+      stability: development
+      unit: "{traces}"
+      enabled: true
+      sum:
+        value_type: int
+        monotonic: true
+      attributes: [sampled, decision_source, policy, trigger]
+    processor_distributed_tail_sampling_decisions_redis_unavailable:
+      description: Number of traces decided without the shared decision because Redis could not be read; redis_unavailable_behavior applied.
+      stability: development
+      unit: "{traces}"
+      enabled: true
+      sum:
+        value_type: int
+        monotonic: true
+      attributes: [sampled]
+    processor_distributed_tail_sampling_global_count_traces_sampled:
+      description: Number of traces decided, by outcome. Same meaning as the tail_sampling processor's metric of the same name.
+      stability: development
+      unit: "{traces}"
+      enabled: true
+      sum:
+        value_type: int
+        monotonic: true
+      attributes: [sampled, decision]
+    processor_distributed_tail_sampling_keep_writes:
+      description: Number of keeps this collector tried to record in Redis, by outcome. rate_limited keeps were refused by rate_limit.
+      stability: development
+      unit: "{traces}"
+      enabled: true
+      sum:
+        value_type: int
+        monotonic: true
+      attributes: [result]
+    processor_distributed_tail_sampling_late_spans:
+      description: Number of spans that arrived after their trace was decided on this collector, or after its shared deadline, by how they were resolved.
+      stability: development
+      unit: "{spans}"
+      enabled: true
+      sum:
+        value_type: int
+        monotonic: true
+      attributes: [resolution, sampled]
+    processor_distributed_tail_sampling_new_trace_id_received:
+      description: Number of new traces seen by this collector.
+      stability: development
+      unit: "{traces}"
+      enabled: true
+      sum:
+        value_type: int
+        monotonic: true
+    processor_distributed_tail_sampling_redis_errors:
+      description: Number of traces for which a Redis operation failed (one failed call counts once per trace in it).
+      stability: development
+      unit: "{traces}"
+      enabled: true
+      sum:
+        value_type: int
+        monotonic: true
+      attributes: [operation]
+    processor_distributed_tail_sampling_redis_jobs_rejected:
+      description: Number of Redis operations not attempted because the queue of pending Redis work was full; they are handled as if Redis were unavailable.
+      stability: development
+      unit: "{jobs}"
+      enabled: true
+      sum:
+        value_type: int
+        monotonic: true
+      attributes: [operation]
+    processor_distributed_tail_sampling_redis_operation_duration:
+      description: Duration of each call to Redis, in microseconds. One call covers a whole batch of traces.
+      stability: development
+      unit: us
+      enabled: true
+      histogram:
+        value_type: int
+        bucket_boundaries: [100, 250, 500, 1000, 2500, 5000, 10000, 25000, 50000, 100000, 250000, 500000, 1000000]
+      attributes: [operation]
+    processor_distributed_tail_sampling_traces_dropped_too_large:
+      description: Number of traces dropped because their spans on this collector exceeded maximum_trace_size_bytes.
+      stability: development
+      unit: "{traces}"
+      enabled: true
+      sum:
+        value_type: int
+        monotonic: true
+    processor_distributed_tail_sampling_traces_evicted:
+      description: Number of traces evicted because num_traces was reached, by outcome. Evicted traces already known to be kept are forwarded.
+      stability: development
+      unit: "{traces}"
+      enabled: true
+      sum:
+        value_type: int
+        monotonic: true
+      attributes: [sampled]
+    processor_distributed_tail_sampling_traces_on_memory:
+      description: Number of traces currently held in memory, including decided traces kept for their late spans when the decision cache is disabled.
+      stability: development
+      unit: "{traces}"
+      enabled: true
+      gauge:
+        value_type: int

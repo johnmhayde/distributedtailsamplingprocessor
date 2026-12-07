@@ -206,6 +206,7 @@ components:
     - processor/delta_to_cumulative
     - processor/delta_to_rate
     - processor/digitaloceandetector
+    - processor/distributed_tail_sampling
     - processor/drain
     - processor/dynatracedetector
     - processor/filter
