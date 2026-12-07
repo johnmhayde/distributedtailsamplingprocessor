@@ -37,11 +37,11 @@ Status: draft for review (Phase 1). Cross-references such as `A6` and `E3` point
   - `latency.threshold_ms` / `upper_threshold_ms`: **trace-level**. It measures min start to max
     end across all spans seen so far, not a single span's duration. This matters for us (E1).
   - `probabilistic.sampling_percentage` / `hash_salt`: a salted FNV hash of the trace ID by
-    default. Behind the `usetracestate` gate it uses `ot=rv` (or `TraceIDToRandomness`) with
+    default (this is the behaviour we copy, E2). Behind the `usetracestate` gate it uses `ot=rv` (or `TraceIDToRandomness`) with
     `pkg/sampling` thresholds, but only when the trace carries OTel sampling info (E2).
-- The evaluators live in `tailsamplingprocessor/internal/sampling` and can't be imported. The
-  three we need are each under about 60 lines and are reimplemented, not copied, because their
-  semantics differ (E1, E2).
+- The evaluators live in `tailsamplingprocessor/internal/sampling` and can't be imported.
+  `status_code` is reimplemented, and `latency` is reimplemented per span (E1). The FNV hash and
+  threshold helpers of `probabilistic` are copied verbatim for identical decisions (E12).
 
 ### 0.2 `adaptivetailsamplingprocessor` (structural template)
 
@@ -128,13 +128,19 @@ probabilistic policy still applies.
 ## 4. Probabilistic policy (1.3)
 
 - Evaluated locally and **never touches Redis**.
-- Randomness comes from the span's `ot=rv` when present, otherwise
-  `sampling.TraceIDToRandomness(traceID)`. The threshold is
-  `sampling.ProbabilityToThreshold(sampling_percentage/100)` (100 gives `AlwaysSampleThreshold`,
-  0 gives "never"). The decision is `threshold.ShouldSample(randomness)`.
-- It is evaluated **per span** (A8). A collector holding spans 1–3 and one holding spans 4–6 use
-  the same inputs, so every collector reaches the same answer.
-- OPEN (E2): whether to mimic `tailsamplingprocessor`'s salted FNV hash (`hash_salt`) instead.
+- **Same algorithm as `tailsamplingprocessor`'s default mode (E2, option B):** keep if
+  `FNV-1a(hash_salt + traceID bytes) <= floor(MaxUint64 × sampling_percentage/100)`.
+  `hash_salt` defaults to `default-hash-seed`, as in `tailsamplingprocessor`. The same config
+  therefore keeps **the same traces** in both processors, which makes migration easy.
+- The decision depends only on the trace ID and config. **Tracestate is never consulted**, so a
+  collector holding spans 1–3 and one holding spans 4–6 always agree, even when only some services
+  put sampling information in tracestate. That isn't true of `tailsamplingprocessor`'s
+  `usetracestate` mode, which switches algorithm per trace (see E2).
+- Trade-off: FNV decisions don't nest with W3C (`rv`-based) head samplers. Kept traces still carry
+  the nominal `th` for `sampling_percentage`, as `tailsamplingprocessor` does on its FNV path.
+- Future (option C, only if needed): an opt-in pure W3C mode (`ot=rv`, otherwise
+  `TraceIDToRandomness`, with `pkg/sampling` thresholds) for deployments that use W3C head
+  sampling.
 
 ### Outgoing `th` (5.5)
 
@@ -273,10 +279,10 @@ processors:
         latency: { threshold_ms: 2000, upper_threshold_ms: 0 }   # PER SPAN (E1)
       - name: baseline
         type: probabilistic
-        probabilistic: { sampling_percentage: 5 }                # hash_salt: OPEN (E2)
+        probabilistic: { sampling_percentage: 5, hash_salt: "" }  # same algorithm as tail_sampling (E2)
 ```
 
-Differences from `tailsamplingprocessor`: the per-span `latency` (E1); `hash_salt` (E2, open); the
+Differences from `tailsamplingprocessor`: the per-span `latency` (E1); the
 added `decision_grace`, `redis`, `key_*`, `tenant_key`, `rate_limit` and
 `redis_unavailable_behavior` fields; and the omitted `sampling_strategy`, `sample_on_first_match`,
 `block_on_overflow`, `num_shards`, `tail_storage` and `decision_wait_after_root_received`.
