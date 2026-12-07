@@ -66,11 +66,11 @@ Status: draft for review (Phase 1). Cross-references such as `A6` and `E3` point
 
 `github.com/redis/go-redis/v9 v9.24.1` is used by `redisreceiver`, `redisstorageextension` and
 `redisfleettrackerextension`. `github.com/alicebob/miniredis/v2 v2.41.0` is used by
-`redisfleettrackerextension`. Neither existing Redis component supports Cluster. miniredis
-doesn't speak the Cluster protocol, so Cluster behaviour is tested as follows: slot and node
-grouping logic is unit-tested directly, and a real Redis Cluster runs in the Phase 7 harness
-(and optionally in an `integrationtest` sub-module, following the `redisfleettrackerextension`
-pattern). See E8.
+`redisfleettrackerextension`. Neither existing Redis component supports Cluster, and to match
+them, this processor starts with a single `endpoint` too (E6). Unit tests use miniredis; the
+Phase 7 harness runs a real Redis. If Cluster support is added later, it needs a real cluster in tests,
+optionally in an `integrationtest` sub-module following the `redisfleettrackerextension`
+pattern. See E8.
 
 ### 0.4 `pkg/sampling`
 
@@ -101,7 +101,7 @@ design is built around making that verdict consistent.
 
 ## 2. Key schema (1.1)
 
-All keys for a trace share a Cluster hash tag on the trace ID, so a trace's keys sit in one slot:
+All keys for a trace share a hash tag on the trace ID. A single endpoint doesn't need it, but it means adding Redis Cluster later (E6) puts a trace's keys in one slot without changing the schema:
 
 | Key | Written by | Value | TTL |
 |-----|-----------|-------|-----|
@@ -134,12 +134,12 @@ probabilistic policy still applies.
   0 gives "never"). The decision is `threshold.ShouldSample(randomness)`.
 - It is evaluated **per span** (A8). A collector holding spans 1–3 and one holding spans 4–6 use
   the same inputs, so every collector reaches the same answer.
-- `hash_salt` is rejected (E2): salting would break W3C consistency.
+- OPEN (E2): whether to mimic `tailsamplingprocessor`'s salted FNV hash (`hash_salt`) instead.
 
 ### Outgoing `th` (5.5)
 
 On a kept trace, every span gets
-`th_out = combine(th_in, min_threshold(votes))` (E3, proposed). Here:
+`th_out = combine(th_in, min_threshold(votes))` (E3, matches `tailsamplingprocessor`). Here:
 
 - any keep-policy vote (local or from Redis) is `th=0`, so `th_out = th_in`
 - a probabilistic-only keep uses the policy's threshold
@@ -171,8 +171,8 @@ landed.
 
 ## 6. Read strategy (1.5)
 
-**Chosen: (a) batched reads per tick.** On standalone Redis this is `MGET` over up to
-`read_batch_size` keys. On Cluster it is pipelined `GET`s, which go-redis groups per node (E6).
+**Chosen: (a) batched reads per tick.** This is `MGET` over up to `read_batch_size` keys. If
+Cluster support is added (E6), it becomes pipelined `GET`s, which go-redis groups per node.
 
 Reasons: there is no extra moving part, and the cost is one read per (trace, collector) at its
 deadline, which is predictable. It also tolerates collectors joining and leaving without
@@ -223,7 +223,7 @@ The default of 5 m covers late spans well past the buffer window.
 | Redis unreachable or slow | Every call has a timeout (`read_timeout` / `write_timeout`, default 200 ms). Failing traces follow `redis_unavailable_behavior`. Probabilistic keeps working unchanged. The `redis_errors` and `decisions{redis_available=false}` metrics are incremented. Logs are rate-limited at `warn`. |
 | `keep_local` (default, A6) | Keep the trace if **this collector** matched a keep policy, or if probabilistic says keep. Other collectors drop their parts, so the trace may be partial. Rate limiting falls back to a local token bucket (L1). |
 | `probabilistic_only` | Only the probabilistic policy decides. Traces stay complete, but error and latency traces are missed during the outage. |
-| Partial Cluster outage | Errors are reported **per key** (E5). Only traces whose slots are unreachable fall back. The rest are decided normally. |
+| Primary failover (e.g. ElastiCache) | Writes and reads fail for a few seconds, and `redis_unavailable_behavior` applies (L8). Errors are reported **per key** (E5), so a future Cluster mode can fall back only for the unreachable slots. |
 | Collector restart mid-trace | Buffered spans are lost (L4). Keep keys and anchors survive in Redis, so spans arriving after the restart are decided correctly. |
 | Shutdown with pending traces | Matches `tailsamplingprocessor`. With `drop_pending_traces_on_shutdown: false` (the default), every pending trace is decided immediately with one final batched read, bounded by the shutdown context. Then the writer is flushed and the Redis client closed. With `true`, pending traces are dropped. `goleak` verifies that no goroutines leak. |
 
@@ -254,11 +254,10 @@ processors:
       traces_per_window: 0           # 0 = unlimited; per tenant
       window: 1s
     redis:
-      endpoint: localhost:6379       # either endpoint...
-      cluster_endpoints: []          # ...or cluster seed nodes, not both
+      endpoint: localhost:6379       # primary endpoint, never a reader or replica endpoint (A13)
       username: ""
       password: ""                   # configopaque.String, never logged
-      db: 0                          # rejected together with cluster_endpoints
+      db: 0
       tls:                           # configtls.ClientConfig
         insecure: true
       dial_timeout: 1s
@@ -274,10 +273,10 @@ processors:
         latency: { threshold_ms: 2000, upper_threshold_ms: 0 }   # PER SPAN (E1)
       - name: baseline
         type: probabilistic
-        probabilistic: { sampling_percentage: 5 }                # hash_salt rejected (E2)
+        probabilistic: { sampling_percentage: 5 }                # hash_salt: OPEN (E2)
 ```
 
-Differences from `tailsamplingprocessor`: the per-span `latency` (E1); `hash_salt` (E2); the
+Differences from `tailsamplingprocessor`: the per-span `latency` (E1); `hash_salt` (E2, open); the
 added `decision_grace`, `redis`, `key_*`, `tenant_key`, `rate_limit` and
 `redis_unavailable_behavior` fields; and the omitted `sampling_strategy`, `sample_on_first_match`,
 `block_on_overflow`, `num_shards`, `tail_storage` and `decision_wait_after_root_received`.
@@ -286,8 +285,7 @@ per-collector by nature.
 
 Validation (3.2): at least one policy; unique non-empty names; a known type; non-empty
 `status_codes` from {OK, ERROR, UNSET}; `threshold_ms > 0` and `upper_threshold_ms` either 0 or
-greater than `threshold_ms`; `sampling_percentage` in [0, 100]; exactly one of `endpoint` or
-`cluster_endpoints`; `key_ttl > decision_wait + decision_grace`; `decision_wait > 0`;
+greater than `threshold_ms`; `sampling_percentage` in [0, 100]; `endpoint` set; `key_ttl > decision_wait + decision_grace`; `decision_wait > 0`;
 `read_batch_size > 0`; a known `redis_unavailable_behavior`.
 
 ## 11. Internal structure
