@@ -221,13 +221,13 @@ The default of 5 m covers late spans well past the buffer window.
 | Failure | Behaviour |
 |---------|-----------|
 | Redis unreachable or slow | Every call has a timeout (`read_timeout` / `write_timeout`, default 200 ms). Failing traces follow `redis_unavailable_behavior`. Probabilistic keeps working unchanged. The `redis_errors` and `decisions{redis_available=false}` metrics are incremented. Logs are rate-limited at `warn`. |
-| `keep_local` (proposed default, A6) | Keep the trace if **this collector** matched a keep policy, or if probabilistic says keep. Other collectors drop their parts, so the trace may be partial. Rate limiting falls back to a local token bucket (L1). |
+| `keep_local` (default, A6) | Keep the trace if **this collector** matched a keep policy, or if probabilistic says keep. Other collectors drop their parts, so the trace may be partial. Rate limiting falls back to a local token bucket (L1). |
 | `probabilistic_only` | Only the probabilistic policy decides. Traces stay complete, but error and latency traces are missed during the outage. |
 | Partial Cluster outage | Errors are reported **per key** (E5). Only traces whose slots are unreachable fall back. The rest are decided normally. |
 | Collector restart mid-trace | Buffered spans are lost (L4). Keep keys and anchors survive in Redis, so spans arriving after the restart are decided correctly. |
 | Shutdown with pending traces | Matches `tailsamplingprocessor`. With `drop_pending_traces_on_shutdown: false` (the default), every pending trace is decided immediately with one final batched read, bounded by the shutdown context. Then the writer is flushed and the Redis client closed. With `true`, pending traces are dropped. `goleak` verifies that no goroutines leak. |
 
-**Why `keep_local` as the default:** with the default config (no `probabilistic` policy),
+**Why `keep_local` is the default (confirmed 2026-12-06):** with the default config (no `probabilistic` policy),
 `probabilistic_only` drops **every** trace during an outage, errors included. That silently loses
 exactly the data operators care about most. A partial error trace still shows the failing span,
 and it is visibly partial. Users who prefer completeness can opt into `probabilistic_only`.
@@ -249,7 +249,7 @@ processors:
     key_prefix: dts
     key_ttl: 5m                      # TTL of keep keys; must be > decision_wait + decision_grace
     read_batch_size: 1000
-    redis_unavailable_behavior: keep_local   # keep_local | probabilistic_only
+    redis_unavailable_behavior: keep_local   # keep_local (default) | probabilistic_only
     rate_limit:
       traces_per_window: 0           # 0 = unlimited; per tenant
       window: 1s
