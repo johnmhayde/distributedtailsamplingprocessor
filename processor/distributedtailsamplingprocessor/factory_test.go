@@ -11,7 +11,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/component/componenttest"
 	"go.opentelemetry.io/collector/consumer/consumertest"
-	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.opentelemetry.io/collector/processor/processortest"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/processor/distributedtailsamplingprocessor/internal/metadata"
@@ -41,20 +40,14 @@ func TestFactoryDefaultConfig(t *testing.T) {
 	assert.Empty(t, cfg.Policies)
 }
 
-func TestFactoryCreateTracesPassesThrough(t *testing.T) {
+func TestFactoryCreateTraces(t *testing.T) {
 	f := NewFactory()
-	sink := new(consumertest.TracesSink)
-	p, err := f.CreateTraces(t.Context(), processortest.NewNopSettings(metadata.Type), f.CreateDefaultConfig(), sink)
+	cfg := f.CreateDefaultConfig().(*Config)
+	cfg.Redis.Endpoint = "127.0.0.1:0" // never connects
+	cfg.Policies = []PolicyCfg{errorsPolicy()}
+	p, err := f.CreateTraces(t.Context(), processortest.NewNopSettings(metadata.Type), cfg, consumertest.NewNop())
 	require.NoError(t, err)
-	assert.False(t, p.Capabilities().MutatesData)
-
+	assert.True(t, p.Capabilities().MutatesData)
 	require.NoError(t, p.Start(t.Context(), componenttest.NewNopHost()))
-	td := ptrace.NewTraces()
-	td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty().SetName("span")
-	require.NoError(t, p.ConsumeTraces(t.Context(), td))
-
-	require.Len(t, sink.AllTraces(), 1)
-	assert.Equal(t, 1, sink.SpanCount())
-
 	require.NoError(t, p.Shutdown(t.Context()))
 }

@@ -46,7 +46,9 @@ func TestLoadConfig(t *testing.T) {
 				DecisionWait:                10 * time.Second,
 				DecisionGrace:               time.Second,
 				NumTraces:                   100_000,
+				BlockOnOverflow:             true,
 				ExpectedNewTracesPerSec:     1000,
+				MaximumTraceSizeBytes:       1 << 20,
 				DropPendingTracesOnShutdown: false,
 				DecisionCache: DecisionCacheConfig{
 					SampledCacheSize:    50_000,

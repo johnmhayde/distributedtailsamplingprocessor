@@ -37,12 +37,17 @@ func TestFakeStoreMatchesRedisSemantics(t *testing.T) {
 	// Tenants are sanitized the same way as in Redis keys.
 	require.Equal(t, []error{nil}, f.MarkKeep(ctx, []KeepRequest{{Key: Key{Tenant: "x:y", TraceID: traceC}, Policy: "p"}}))
 	assert.Equal(t, []Decision{{Keep: true, Policy: "p"}}, f.GetDecisions(ctx, []Key{{Tenant: "x_y", TraceID: traceC}}))
+	_, ok = f.Kept(Key{Tenant: "x:y", TraceID: traceC})
+	assert.True(t, ok, "Kept normalizes the tenant like every other method")
+	require.Equal(t, []error{nil}, f.MarkKeep(ctx, []KeepRequest{{Key: Key{TraceID: traceB}, Policy: "q"}}))
+	_, ok = f.Kept(Key{TraceID: traceB})
+	assert.True(t, ok, "an empty tenant is stored as the default tenant")
 
 	ok, err := f.AllowRate(ctx, "t", early)
 	require.NoError(t, err)
 	assert.True(t, ok, "rate limiting is disabled")
 
-	assert.Equal(t, FakeCalls{FirstSeen: 2, MarkKeep: 2, GetDecisions: 2, AllowRate: 1}, f.Calls())
+	assert.Equal(t, FakeCalls{FirstSeen: 2, MarkKeep: 3, GetDecisions: 2, AllowRate: 1}, f.Calls())
 	assert.NoError(t, f.Close())
 }
 

@@ -74,6 +74,7 @@ func (f *FakeStore) FailKey(k Key, err error) {
 func (f *FakeStore) Kept(k Key) (string, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	k.Tenant = SanitizeTenant(k.Tenant)
 	p, ok := f.keeps[k]
 	return p, ok
 }

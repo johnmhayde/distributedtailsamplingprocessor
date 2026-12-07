@@ -5,8 +5,12 @@ distributed_tail_sampling:
   decision_grace: 1s
   # Maximum number of traces buffered in memory.
   num_traces: 100000
+  # When num_traces is reached: wait for space (true) or evict the oldest trace (false).
+  block_on_overflow: true
   # Used to pre-size internal data structures.
   expected_new_traces_per_sec: 1000
+  # Drop a trace whose buffered spans grow past this many bytes. 0 disables the limit.
+  maximum_trace_size_bytes: 1048576
   # Decide buffered traces immediately on shutdown (false) or drop them (true).
   drop_pending_traces_on_shutdown: false
   # Caches of recent decisions, used for spans that arrive after their trace was decided.

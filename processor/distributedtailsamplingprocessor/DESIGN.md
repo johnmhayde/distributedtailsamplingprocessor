@@ -166,7 +166,7 @@ On a kept trace, every span gets
    the anchor is earlier than our own sighting (it usually is), the deadline moves earlier. A late
    span that reaches a collector that never saw the trace finds an old anchor, so its deadline is
    already past and it is decided at the next tick (this is the "then Redis" path in §7).
-3. **Deadline (tick, every `tick_interval` = 1 s, matching `tailsamplingprocessor`).** Collect
+3. **Deadline (tick every 1 s, matching `tailsamplingprocessor`; see §9 for the exact tick).** Collect
    the due traces, read their `keep` keys in batches of `read_batch_size`, and keep a trace if
    Redis says keep **or** the probabilistic policy says keep. Otherwise drop it. Record each
    verdict in the decision cache.
@@ -213,14 +213,39 @@ The default of 5 m covers late spans well past the buffer window.
 
 ## 9. Memory and buffering (1.8)
 
-- `num_traces` (default 50 000) bounds buffered traces. It is enforced by sharded maps, each
-  holding `num_traces / shards` traces, with FIFO eviction of the oldest trace.
-- **Evicted trace:** decided immediately with **no Redis read** (L3). It is kept if `localKeep`
-  is set or the probabilistic policy says keep, and dropped otherwise. The verdict goes into the
-  decision cache, and the `evictions` metric records the outcome.
-- `expected_new_traces_per_sec` pre-sizes maps, as in `tailsamplingprocessor`.
-- Write queue: bounded at `num_traces`. When it is full, the write is dropped and counted as a
-  Redis error for that trace (`keep_local` still keeps a locally matched trace).
+The buffering model is `tailsamplingprocessor`'s, with Redis kept off the hot path:
+
+- **One event loop** owns all trace state: a `traceID -> traceState` map, a FIFO
+  `deleteTraceQueue` for eviction, the decision cache, and the `idbatcher` deadline ring
+  (copied, E19). `ConsumeTraces` splits each batch by trace with the copied split code and
+  sends it on `workChan`, which holds `runtime.NumCPU()` batches, as in `tailsamplingprocessor`.
+- **The I/O worker** is the only goroutine that calls Redis. The event loop hands it jobs
+  without blocking. Each round, the worker combines every queued job (up to 4096) into one
+  `FirstSeen` call, rate checks plus one `MarkKeep` call, and the reads, in that order. It posts
+  the results back to the event loop, which applies them.
+  The job queue holds `num_traces` jobs. A job that does not fit is handled as if Redis were
+  unreachable.
+- **Deadlines.** The batcher has `ceil((decision_wait + decision_grace) / 1s)` one-second
+  batches. As in `tailsamplingprocessor`, a trace is decided on tick `numBatches + 1` after it is
+  first seen: never early, at most one tick late. When the shared `first_seen` anchor arrives, the
+  trace moves to an earlier batch if the shared deadline is sooner (`MoveToEarlierBatch`).
+  Deadlines never move later.
+- **`num_traces`** (default 50 000) bounds buffered traces. On overflow:
+  - `block_on_overflow: false` (the default): the oldest trace is evicted. Unlike
+    `tailsamplingprocessor`, which always drops it, an undecided trace that is **already known to
+    be kept** is forwarded: either a keep policy matched here (and its keep was written, is
+    queued, or failed under `keep_local`), or `probabilistic` keeps it. Anything else is dropped.
+    Eviction never reads Redis (E21, L3).
+  - `block_on_overflow: true`: ingest waits, while ticks and Redis results keep being processed,
+    until space frees up. Decided traces held only for late spans (decision cache disabled) are
+    freed first. If shutdown starts while ingest is waiting, the wait ends and shutdown proceeds.
+- **`maximum_trace_size_bytes`**: as in `tailsamplingprocessor`, a trace whose buffered spans
+  grow past the limit is dropped before its decision. The size is only measured when the limit
+  is set.
+- After a decision, the trace's spans are released and the trace leaves memory **if** the
+  decision cache recorded it. Otherwise it stays, holding no spans, so late spans still follow
+  the decision until it is evicted, exactly as in `tailsamplingprocessor`.
+- `expected_new_traces_per_sec` pre-sizes the batcher's maps, as in `tailsamplingprocessor`.
 
 ### 9.1 Failure modes (1.9)
 
@@ -299,8 +324,12 @@ greater than `threshold_ms`; `sampling_percentage` in [0, 100]; `endpoint` set; 
 ```
 config.go factory.go processor.go     public surface is only Config + NewFactory
 internal/store      DecisionStore interface, RedisStore, FakeStore (tests)
-internal/policy     statusCode, latency, probabilistic evaluators (per span)
-internal/buffer     sharded trace buffer, deadline queue, eviction
+internal/policy     status_code and latency keep policies, probabilistic (FNV), th writer
+internal/idbatcher  deadline batches (copied from tailsamplingprocessor)
+processor.go        event loop: buffering, eviction, deadlines, decisions, shutdown
+ioworker.go         the only goroutine that calls the store; batches calls per round
+split.go            ingest split by trace ID (copied from tailsamplingprocessor)
+cache.go            decision cache (golang-lru/v2, as in adaptive_tail_sampling)
 redis_client.go     builds the go-redis client (TLS, timeouts) from the redis: block
 internal/metadata   mdatagen output
 ```

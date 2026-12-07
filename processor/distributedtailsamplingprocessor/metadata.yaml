@@ -15,3 +15,13 @@ status:
 
 tests:
   skip_context_propagation: true
+  config:
+    # Port 0 never accepts connections, so generated tests cannot touch a
+    # local Redis; the processor runs as if Redis were unreachable.
+    redis:
+      endpoint: 127.0.0.1:0
+    policies:
+      - name: errors
+        type: status_code
+        status_code:
+          status_codes: [ERROR]

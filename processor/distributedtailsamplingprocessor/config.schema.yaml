@@ -130,6 +130,13 @@ $defs:
 description: Config holds the configuration for the distributed tail sampling processor.
 type: object
 properties:
+  block_on_overflow:
+    description: BlockOnOverflow determines the behavior when NumTraces is reached.
+      If true, ingest waits for space; otherwise the oldest trace is evicted to make
+      space. An evicted trace is forwarded if it is already known to be kept (a keep
+      policy matched on this collector, or the probabilistic policy keeps it) and
+      dropped otherwise.
+    type: boolean
   decision_cache:
     description: DecisionCache sizes the caches of recent decisions used for late
       spans.
@@ -160,6 +167,12 @@ properties:
       than DecisionWait + DecisionGrace.
     type: string
     format: duration
+  maximum_trace_size_bytes:
+    description: MaximumTraceSizeBytes is the largest size, in bytes, of the spans
+      of one trace buffered on this collector. A trace that grows past it is dropped
+      before its decision to keep memory predictable. 0 disables the limit.
+    type: integer
+    x-customType: uint64
   num_traces:
     description: NumTraces is the maximum number of traces buffered in memory at once.
     type: integer

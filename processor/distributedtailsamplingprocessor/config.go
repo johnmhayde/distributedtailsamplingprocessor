@@ -51,8 +51,18 @@ type Config struct {
 	DecisionGrace time.Duration `mapstructure:"decision_grace"`
 	// NumTraces is the maximum number of traces buffered in memory at once.
 	NumTraces uint64 `mapstructure:"num_traces"`
+	// BlockOnOverflow determines the behavior when NumTraces is reached. If true,
+	// ingest waits for space; otherwise the oldest trace is evicted to make space.
+	// An evicted trace is forwarded if it is already known to be kept (a keep
+	// policy matched on this collector, or the probabilistic policy keeps it)
+	// and dropped otherwise.
+	BlockOnOverflow bool `mapstructure:"block_on_overflow"`
 	// ExpectedNewTracesPerSec is used to pre-size internal data structures.
 	ExpectedNewTracesPerSec uint64 `mapstructure:"expected_new_traces_per_sec"`
+	// MaximumTraceSizeBytes is the largest size, in bytes, of the spans of one
+	// trace buffered on this collector. A trace that grows past it is dropped
+	// before its decision to keep memory predictable. 0 disables the limit.
+	MaximumTraceSizeBytes uint64 `mapstructure:"maximum_trace_size_bytes"`
 	// DropPendingTracesOnShutdown drops buffered traces on shutdown instead of
 	// deciding them immediately.
 	DropPendingTracesOnShutdown bool `mapstructure:"drop_pending_traces_on_shutdown"`
