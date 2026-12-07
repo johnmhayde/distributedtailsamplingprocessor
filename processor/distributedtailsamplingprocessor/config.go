@@ -4,10 +4,15 @@
 package distributedtailsamplingprocessor // import "github.com/open-telemetry/opentelemetry-collector-contrib/processor/distributedtailsamplingprocessor"
 
 import (
+	"errors"
+	"fmt"
+	"math"
+	"strings"
 	"time"
 
 	"go.opentelemetry.io/collector/config/configopaque"
 	"go.opentelemetry.io/collector/config/configtls"
+	"go.opentelemetry.io/collector/confmap"
 )
 
 // PolicyType indicates the type of sampling policy.
@@ -174,4 +179,153 @@ type ProbabilisticCfg struct {
 
 	// prevent unkeyed literal initialization
 	_ struct{}
+}
+
+var _ confmap.Validator = (*Config)(nil)
+
+// Validate checks the processor configuration. It reports every problem found,
+// not only the first one. Nested TLS settings are validated by configtls.
+func (cfg *Config) Validate() error {
+	var errs []error
+
+	if cfg.DecisionWait <= 0 {
+		errs = append(errs, errors.New("decision_wait must be greater than 0"))
+	}
+	if cfg.DecisionGrace < 0 {
+		errs = append(errs, errors.New("decision_grace must not be negative"))
+	}
+	if cfg.NumTraces == 0 {
+		errs = append(errs, errors.New("num_traces must be greater than 0"))
+	}
+	if cfg.DecisionCache.SampledCacheSize < 0 {
+		errs = append(errs, errors.New("decision_cache.sampled_cache_size must not be negative"))
+	}
+	if cfg.DecisionCache.NonSampledCacheSize < 0 {
+		errs = append(errs, errors.New("decision_cache.non_sampled_cache_size must not be negative"))
+	}
+	if cfg.KeyPrefix == "" {
+		errs = append(errs, errors.New("key_prefix must not be empty"))
+	} else if strings.ContainsAny(cfg.KeyPrefix, "{}") {
+		// Braces would be read as a Redis Cluster hash tag and change key placement.
+		errs = append(errs, fmt.Errorf("key_prefix %q must not contain '{' or '}'", cfg.KeyPrefix))
+	}
+	if window := cfg.DecisionWait + cfg.DecisionGrace; cfg.KeyTTL <= window {
+		errs = append(errs, fmt.Errorf("key_ttl (%s) must be greater than decision_wait + decision_grace (%s)", cfg.KeyTTL, window))
+	}
+	if cfg.ReadBatchSize <= 0 {
+		errs = append(errs, errors.New("read_batch_size must be greater than 0"))
+	}
+	switch cfg.RedisUnavailableBehavior {
+	case KeepLocal, ProbabilisticOnly:
+	default:
+		errs = append(errs, fmt.Errorf("redis_unavailable_behavior %q is invalid, expected %q or %q", cfg.RedisUnavailableBehavior, KeepLocal, ProbabilisticOnly))
+	}
+	errs = append(errs, cfg.RateLimit.validate()...)
+	errs = append(errs, cfg.Redis.validate()...)
+	errs = append(errs, validatePolicies(cfg.Policies)...)
+
+	return errors.Join(errs...)
+}
+
+func (rl *RateLimitConfig) validate() []error {
+	var errs []error
+	if rl.TracesPerWindow < 0 {
+		errs = append(errs, errors.New("rate_limit.traces_per_window must not be negative"))
+	}
+	if rl.TracesPerWindow > 0 && rl.Window <= 0 {
+		errs = append(errs, errors.New("rate_limit.window must be greater than 0 when rate_limit.traces_per_window is set"))
+	}
+	return errs
+}
+
+func (rc *RedisConfig) validate() []error {
+	var errs []error
+	if rc.Endpoint == "" {
+		errs = append(errs, errors.New("redis.endpoint must be set"))
+	}
+	if rc.DB < 0 {
+		errs = append(errs, errors.New("redis.db must not be negative"))
+	}
+	if rc.PoolSize < 0 {
+		errs = append(errs, errors.New("redis.pool_size must not be negative"))
+	}
+	for _, t := range []struct {
+		name string
+		d    time.Duration
+	}{
+		{"redis.dial_timeout", rc.DialTimeout},
+		{"redis.read_timeout", rc.ReadTimeout},
+		{"redis.write_timeout", rc.WriteTimeout},
+	} {
+		if t.d <= 0 {
+			errs = append(errs, fmt.Errorf("%s must be greater than 0", t.name))
+		}
+	}
+	return errs
+}
+
+func validatePolicies(policies []PolicyCfg) []error {
+	if len(policies) == 0 {
+		return []error{errors.New("at least one policy must be configured")}
+	}
+	var errs []error
+	seen := make(map[string]struct{}, len(policies))
+	for i := range policies {
+		p := &policies[i]
+		if p.Name == "" {
+			errs = append(errs, fmt.Errorf("policies[%d]: name must not be empty", i))
+		} else if _, dup := seen[p.Name]; dup {
+			errs = append(errs, fmt.Errorf("policies[%d]: duplicate policy name %q", i, p.Name))
+		} else {
+			seen[p.Name] = struct{}{}
+		}
+		if err := p.validate(); err != nil {
+			errs = append(errs, fmt.Errorf("policies[%d] (%q): %w", i, p.Name, err))
+		}
+	}
+	return errs
+}
+
+func (p *PolicyCfg) validate() error {
+	switch p.Type {
+	case StatusCode:
+		return p.StatusCodeCfg.validate()
+	case Latency:
+		return p.LatencyCfg.validate()
+	case Probabilistic:
+		return p.ProbabilisticCfg.validate()
+	default:
+		return fmt.Errorf("unknown policy type %q, expected one of %q, %q or %q", p.Type, StatusCode, Latency, Probabilistic)
+	}
+}
+
+func (sc *StatusCodeCfg) validate() error {
+	if len(sc.StatusCodes) == 0 {
+		return errors.New("status_code.status_codes must contain at least one status code")
+	}
+	for _, code := range sc.StatusCodes {
+		switch code {
+		case "OK", "ERROR", "UNSET":
+		default:
+			return fmt.Errorf("unknown status code %q, supported: OK, ERROR, UNSET", code)
+		}
+	}
+	return nil
+}
+
+func (lc *LatencyCfg) validate() error {
+	if lc.ThresholdMs <= 0 {
+		return errors.New("latency.threshold_ms must be greater than 0")
+	}
+	if lc.UpperThresholdMs != 0 && lc.UpperThresholdMs <= lc.ThresholdMs {
+		return errors.New("latency.upper_threshold_ms must be 0 or greater than latency.threshold_ms")
+	}
+	return nil
+}
+
+func (pc *ProbabilisticCfg) validate() error {
+	if math.IsNaN(pc.SamplingPercentage) || pc.SamplingPercentage < 0 || pc.SamplingPercentage > 100 {
+		return fmt.Errorf("probabilistic.sampling_percentage must be between 0 and 100, got %v", pc.SamplingPercentage)
+	}
+	return nil
 }

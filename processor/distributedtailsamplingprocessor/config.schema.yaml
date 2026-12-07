@@ -1,0 +1,191 @@
+$defs:
+  decision_cache_config:
+    description: DecisionCacheConfig sizes the LRU caches of recent decisions.
+    type: object
+    properties:
+      non_sampled_cache_size:
+        description: NonSampledCacheSize is the number of dropped trace IDs remembered.
+          0 disables the cache.
+        type: integer
+      sampled_cache_size:
+        description: SampledCacheSize is the number of kept trace IDs remembered.
+          0 disables the cache.
+        type: integer
+  latency_cfg:
+    description: LatencyCfg configures a latency policy. Durations are measured per
+      span.
+    type: object
+    properties:
+      threshold_ms:
+        description: ThresholdMs is the lower bound, in milliseconds, that a span's
+          duration must exceed.
+        type: integer
+        x-customType: int64
+      upper_threshold_ms:
+        description: UpperThresholdMs is an optional inclusive upper bound in milliseconds.
+          0 means no upper bound.
+        type: integer
+        x-customType: int64
+  policy_cfg:
+    description: PolicyCfg holds the configuration of one sampling policy. Field names
+      match the tail_sampling processor.
+    type: object
+    properties:
+      latency:
+        description: LatencyCfg configures a latency policy.
+        $ref: latency_cfg
+      name:
+        description: Name is the unique name of the policy.
+        type: string
+      probabilistic:
+        description: ProbabilisticCfg configures a probabilistic policy.
+        $ref: probabilistic_cfg
+      status_code:
+        description: StatusCodeCfg configures a status_code policy.
+        $ref: status_code_cfg
+      type:
+        description: Type is the type of the policy.
+        $ref: policy_type
+  policy_type:
+    description: PolicyType indicates the type of sampling policy.
+    type: string
+  probabilistic_cfg:
+    description: ProbabilisticCfg configures a probabilistic policy.
+    type: object
+    properties:
+      hash_salt:
+        description: HashSalt is mixed into the trace ID hash. Using the same salt
+          as a tail_sampling processor gives the same decisions.
+        type: string
+      sampling_percentage:
+        description: SamplingPercentage is the percentage of traces to keep, from
+          0 to 100.
+        type: number
+        x-customType: float64
+  rate_limit_config:
+    description: RateLimitConfig caps how many traces keep policies may keep, per
+      tenant.
+    type: object
+    properties:
+      traces_per_window:
+        description: TracesPerWindow is the maximum number of traces kept by keep
+          policies in one window, per tenant. 0 disables rate limiting.
+        type: integer
+        x-customType: int64
+      window:
+        description: Window is the length of a rate-limit window.
+        type: string
+        format: duration
+  redis_config:
+    description: RedisConfig configures the Redis connection. Field names match the
+      redis_fleet_tracker extension.
+    type: object
+    properties:
+      db:
+        description: DB is the Redis database index.
+        type: integer
+      dial_timeout:
+        description: DialTimeout bounds establishing a new connection.
+        type: string
+        format: duration
+      endpoint:
+        description: Endpoint is the Redis primary address as host:port. For ElastiCache,
+          use the primary endpoint, never the reader endpoint.
+        type: string
+      password:
+        description: Password is the Redis password or AUTH token.
+        $ref: go.opentelemetry.io/collector/config/configopaque.string
+      pool_size:
+        description: PoolSize is the maximum number of connections. 0 uses the client
+          library default.
+        type: integer
+      read_timeout:
+        description: ReadTimeout bounds every read from Redis.
+        type: string
+        format: duration
+      tls:
+        description: TLS configures the client TLS settings.
+        $ref: go.opentelemetry.io/collector/config/configtls.client_config
+      username:
+        description: Username is the Redis ACL user name.
+        type: string
+      write_timeout:
+        description: WriteTimeout bounds every write to Redis.
+        type: string
+        format: duration
+  redis_unavailable_behavior:
+    description: RedisUnavailableBehavior selects how keep policies behave when Redis
+      cannot be reached.
+    type: string
+  status_code_cfg:
+    description: StatusCodeCfg configures a status_code policy.
+    type: object
+    properties:
+      status_codes:
+        description: 'StatusCodes are the span status codes to match: OK, ERROR or
+          UNSET.'
+        type: array
+        items:
+          type: string
+description: Config holds the configuration for the distributed tail sampling processor.
+type: object
+properties:
+  decision_cache:
+    description: DecisionCache sizes the caches of recent decisions used for late
+      spans.
+    $ref: decision_cache_config
+  decision_grace:
+    description: DecisionGrace is added to DecisionWait to absorb keep-write propagation,
+      tick granularity and clock skew between collectors.
+    type: string
+    format: duration
+  decision_wait:
+    description: DecisionWait is how long to wait after a trace is first seen by any
+      collector before deciding whether to keep it.
+    type: string
+    format: duration
+  drop_pending_traces_on_shutdown:
+    description: DropPendingTracesOnShutdown drops buffered traces on shutdown instead
+      of deciding them immediately.
+    type: boolean
+  expected_new_traces_per_sec:
+    description: ExpectedNewTracesPerSec is used to pre-size internal data structures.
+    type: integer
+    x-customType: uint64
+  key_prefix:
+    description: KeyPrefix is prepended to every Redis key.
+    type: string
+  key_ttl:
+    description: KeyTTL is the time to live of keep keys in Redis. It must be greater
+      than DecisionWait + DecisionGrace.
+    type: string
+    format: duration
+  num_traces:
+    description: NumTraces is the maximum number of traces buffered in memory at once.
+    type: integer
+    x-customType: uint64
+  policies:
+    description: Policies are the sampling policies. A trace is kept if any policy
+      keeps it.
+    type: array
+    items:
+      $ref: policy_cfg
+  rate_limit:
+    description: RateLimit caps how many traces keep policies may keep.
+    $ref: rate_limit_config
+  read_batch_size:
+    description: ReadBatchSize is the maximum number of keys read from Redis in one
+      request.
+    type: integer
+  redis:
+    description: Redis configures the connection to the shared decision store.
+    $ref: redis_config
+  redis_unavailable_behavior:
+    description: RedisUnavailableBehavior selects how keep policies behave when Redis
+      cannot be reached.
+    $ref: redis_unavailable_behavior
+  tenant_key:
+    description: TenantKey is the name of a resource or span attribute whose value
+      scopes Redis keys and rate limits. Resource attributes are checked first. Empty
+      disables tenancy.
+    type: string

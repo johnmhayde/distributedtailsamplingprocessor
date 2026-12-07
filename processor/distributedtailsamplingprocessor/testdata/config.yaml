@@ -56,3 +56,49 @@ distributed_tail_sampling:
       probabilistic:
         hash_salt: my-salt
         sampling_percentage: 5
+
+# Smallest valid configuration: everything else uses defaults.
+distributed_tail_sampling/minimal:
+  redis:
+    endpoint: localhost:6379
+  policies:
+    - name: errors
+      type: status_code
+      status_code:
+        status_codes: [ERROR]
+
+# Invalid: no policies.
+distributed_tail_sampling/no_policies:
+  redis:
+    endpoint: localhost:6379
+
+# Invalid: key_ttl not greater than decision_wait + decision_grace.
+distributed_tail_sampling/short_key_ttl:
+  decision_wait: 30s
+  decision_grace: 2s
+  key_ttl: 32s
+  redis:
+    endpoint: localhost:6379
+  policies:
+    - name: errors
+      type: status_code
+      status_code:
+        status_codes: [ERROR]
+
+# Invalid: unknown policy type.
+distributed_tail_sampling/unknown_policy_type:
+  redis:
+    endpoint: localhost:6379
+  policies:
+    - name: attrs
+      type: string_attribute
+
+# Invalid: misspelled field is rejected when unmarshaling.
+distributed_tail_sampling/unknown_field:
+  redis:
+    endpoint: localhost:6379
+  policies:
+    - name: baseline
+      type: probabilistic
+      probabilistic:
+        sampling_percent: 5
